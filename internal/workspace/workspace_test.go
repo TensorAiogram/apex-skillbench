@@ -76,6 +76,42 @@ func TestPrepareCopiesFixtureAndBuildsManifest(t *testing.T) {
 	}
 }
 
+func TestSnapshotMatchesPreparedManifestWithoutWriting(t *testing.T) {
+	source := makeFixture(t)
+	before := snapshotTree(t, source)
+	want, err := Prepare(filepath.Join(t.TempDir(), "copy"), source, DefaultLimits())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := Snapshot(source, DefaultLimits())
+	if err != nil {
+		t.Fatalf("Snapshot: %v", err)
+	}
+	if got.ContentHash != want.ContentHash || got.FileCount != want.FileCount || got.TotalBytes != want.TotalBytes {
+		t.Fatalf("snapshot differs from prepared manifest: got=%+v want=%+v", got, want)
+	}
+	if after := snapshotTree(t, source); !equalSnapshots(before, after) {
+		t.Fatal("Snapshot modified source directory")
+	}
+}
+
+func TestSnapshotRejectsSymlink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symlink creation may require elevated privileges on Windows")
+	}
+	root := t.TempDir()
+	outside := filepath.Join(t.TempDir(), "outside.txt")
+	if err := os.WriteFile(outside, []byte("outside"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, filepath.Join(root, "linked.txt")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if _, err := Snapshot(root, DefaultLimits()); !errors.Is(err, ErrUnsafe) {
+		t.Fatalf("Snapshot with symlink = %v, want ErrUnsafe", err)
+	}
+}
+
 func TestPrepareIsDeterministic(t *testing.T) {
 	source := makeFixture(t)
 	root := t.TempDir()

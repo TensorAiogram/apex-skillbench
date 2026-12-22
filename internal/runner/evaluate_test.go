@@ -3,6 +3,7 @@ package runner
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -398,6 +399,35 @@ func assertNoTempFiles(t *testing.T, dir string) {
 	})
 	if err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestEvaluateWritesVersionedEvaluationArtifact(t *testing.T) {
+	suite := fileTaskSuite(t)
+	_, runDir := prepareTestRun(t, suite, "file-task", PrepareOptions{})
+	results, err := Evaluate(context.Background(), EvaluateOptions{RunDir: runDir})
+	if err != nil {
+		t.Fatalf("Evaluate: %v", err)
+	}
+	if results.Status != StatusCompleted {
+		t.Fatalf("results=%+v", results)
+	}
+	data, err := os.ReadFile(filepath.Join(runDir, "evaluation.json"))
+	if err != nil {
+		t.Fatalf("evaluation artifact missing: %v", err)
+	}
+	if len(data) == 0 || len(data) > 8<<20 {
+		t.Fatalf("evaluation artifact size=%d", len(data))
+	}
+	var report map[string]any
+	if err := json.Unmarshal(data, &report); err != nil {
+		t.Fatalf("evaluation JSON: %v", err)
+	}
+	if report["schema_version"] != float64(2) || report["run_id"] == nil {
+		t.Fatalf("evaluation report=%+v", report)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, "hash.sha256")); err != nil {
+		t.Fatalf("evaluation hash missing: %v", err)
 	}
 }
 

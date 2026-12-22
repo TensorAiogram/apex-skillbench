@@ -127,6 +127,41 @@ func TestRecoverInterruptedRunPreservesArtifacts(t *testing.T) {
 	}
 }
 
+func TestRecoverWithCompleteValidResultsPreservesEvidence(t *testing.T) {
+	suite := fileTaskSuite(t)
+	_, runDir := prepareTestRun(t, suite, "file-task", PrepareOptions{})
+	markRunEvaluating(t, runDir)
+	resultsDoc := Results{
+		SchemaVersion: ResultsSchemaVersion,
+		RunID:         func() string { r, _ := LoadRun(runDir); return r.ID }(),
+		Status:        StatusCompleted,
+		StartedAt:     time.Now().UTC().Add(-time.Second),
+		CompletedAt:   time.Now().UTC(),
+		Checks:        []CheckResult{{ID: "stats exists", Name: "stats exists", Type: "file_exists", Status: CheckPassed, DurationMS: 1}},
+	}
+	resultsDoc.Summary = Summarize(resultsDoc.Checks)
+	data, err := marshalJSON(resultsDoc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(runDir, ResultsFileName), data, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	recovered, err := Recover(RecoverOptions{RunDir: runDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if recovered.Status != StatusFailed {
+		t.Fatalf("recovered status = %s", recovered.Status)
+	}
+	if !hasRunError(recovered.Errors, "evaluation_interrupted") {
+		t.Fatalf("missing interruption detail: %+v", recovered.Errors)
+	}
+	if _, err := os.Stat(filepath.Join(runDir, ResultsFileName)); err != nil {
+		t.Fatalf("complete results removed: %v", err)
+	}
+}
+
 func TestRecoverRefusesActiveLockAndNonInterruptedRun(t *testing.T) {
 	suite := fileTaskSuite(t)
 	_, runDir := prepareTestRun(t, suite, "file-task", PrepareOptions{})

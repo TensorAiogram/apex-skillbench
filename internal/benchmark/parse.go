@@ -16,13 +16,14 @@ import (
 // what is measured without anyone noticing.
 var (
 	suiteKeys      = []string{"schema_version", "id", "name", "description", "version", "metadata", "tasks"}
-	taskKeys       = []string{"id", "name", "description", "category", "difficulty", "input", "workspace", "expected", "evaluation", "timeout_seconds", "tags", "metadata"}
+	taskKeys       = []string{"id", "name", "description", "category", "difficulty", "input", "workspace", "agent", "expected", "evaluation", "timeout_seconds", "tags", "metadata"}
 	inputKeys      = []string{"instructions"}
 	workspaceKeys  = []string{"fixture"}
+	agentKeys      = []string{"prompt"}
 	expectedKeys   = []string{"outcomes"}
 	evaluationKeys = []string{"checks"}
-	commonCheckKey = []string{"type", "name"}
-	allCheckKeys   = []string{"type", "name", "argv", "expect_exit_code", "expect_stdout_contains", "path", "text", "pointer", "value"}
+	commonCheckKey = []string{"type", "name", "weight"}
+	allCheckKeys   = []string{"type", "name", "weight", "argv", "expect_exit_code", "expect_stdout_contains", "path", "text", "pointer", "value"}
 )
 
 var yamlLinePattern = regexp.MustCompile(`line (\d+)`)
@@ -120,6 +121,10 @@ func (p *parser) task(node *yaml.Node, field string) Task {
 		ws := p.workspace(v, joinField(field, "workspace"))
 		t.Workspace = &ws
 	}
+	if v, ok := fields["agent"]; ok {
+		a := p.agent(v, joinField(field, "agent"))
+		t.Agent = &a
+	}
 	if v, ok := fields["expected"]; ok {
 		t.Expected = p.expected(v, joinField(field, "expected"))
 	}
@@ -154,6 +159,11 @@ func (p *parser) input(node *yaml.Node, field string) Input {
 func (p *parser) workspace(node *yaml.Node, field string) Workspace {
 	fields := p.mappingFields(node, field, workspaceKeys)
 	return Workspace{Fixture: p.optionalString(fields, field, "fixture")}
+}
+
+func (p *parser) agent(node *yaml.Node, field string) AgentTask {
+	fields := p.mappingFields(node, field, agentKeys)
+	return AgentTask{Prompt: p.optionalString(fields, field, "prompt")}
 }
 
 func (p *parser) expected(node *yaml.Node, field string) Expected {
@@ -203,6 +213,11 @@ func (p *parser) check(node *yaml.Node, field string) Check {
 	var c Check
 	c.Type = typ
 	c.Name = p.optionalString(fields, field, "name")
+	if v, ok := fields["weight"]; ok {
+		if n, ok := p.intValue(v, joinField(field, "weight")); ok {
+			c.Weight = n
+		}
+	}
 	if v, ok := fields["argv"]; ok {
 		c.Argv = p.stringList(v, joinField(field, "argv"))
 	}

@@ -9,7 +9,9 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/apex-skillbench/apex-skillbench/internal/agent"
 	"github.com/apex-skillbench/apex-skillbench/internal/benchmark"
+	"github.com/apex-skillbench/apex-skillbench/internal/evaluation"
 	"github.com/apex-skillbench/apex-skillbench/internal/workspace"
 )
 
@@ -120,6 +122,42 @@ func Evaluate(ctx context.Context, opts EvaluateOptions) (*Results, error) {
 	if err != nil {
 		return nil, err
 	}
+
+	evalWorkspace := workspacePath
+	isAgentTask := definition.Task.Agent != nil
+	if isAgentTask {
+		if r.Submission == nil || r.Submission.Directory != SubmissionDirName {
+			return nil, fmt.Errorf("%w: agent task has no submission workspace", ErrRunInvalid)
+		}
+		if r.AgentState == nil {
+			return nil, fmt.Errorf("%w: task %q defines an agent prompt; run apex benchmark agent-run first", ErrAgentNotCompleted, r.TaskID)
+		}
+		submissionPath := filepath.Join(absRunDir, SubmissionDirName)
+		switch r.AgentState.Status {
+		case AgentCompleted:
+			subInfo, statErr := os.Lstat(submissionPath)
+			if statErr != nil || subInfo.Mode()&fs.ModeSymlink != 0 || !subInfo.IsDir() {
+				return nil, fmt.Errorf("%w: submission must be a real directory", ErrRunInvalid)
+			}
+			if err := verifyMountedSkills(submissionPath, r.AgentState.Skills); err != nil {
+				return nil, fmt.Errorf("%w: %v", ErrSkillIntegrity, err)
+			}
+			res, loadErr := LoadAgentResult(absRunDir, *r)
+			if loadErr != nil {
+				return nil, fmt.Errorf("%w: %v", ErrAgentNotCompleted, loadErr)
+			}
+			if res.Status != agent.StatusCompleted {
+				return nil, fmt.Errorf("%w: agent result status is %s", ErrAgentNotCompleted, res.Status)
+			}
+		case AgentRunning:
+			// We hold the run lock here, so no active agent process remains.
+			return nil, fmt.Errorf("%w: agent execution status is running with no active lock holder and was interrupted; use apex benchmark recover: %w", ErrAgentNotCompleted, ErrAgentInterrupted)
+		default:
+			return nil, fmt.Errorf("%w: agent execution status is %s; no automatic rerun is performed", ErrAgentNotCompleted, r.AgentState.Status)
+		}
+		evalWorkspace = submissionPath
+	}
+
 	checks := definition.Task.Evaluation.Checks
 	if hasCommandCheck(checks) && !opts.AllowCommands {
 		return nil, fmt.Errorf("%w: task contains command checks; pass --allow-commands to authorize local command execution (this is not a sandbox)", ErrCommandsUnauthorized)
@@ -153,10 +191,32 @@ func Evaluate(ctx context.Context, opts EvaluateOptions) (*Results, error) {
 	}
 
 	startedAt := opts.Now().UTC()
-	evalCtx, cancel := context.WithTimeout(ctx, time.Duration(r.Execution.TimeoutSeconds)*time.Second)
+	taskSeconds := r.Execution.TimeoutSeconds
+	if r.Execution.TaskTimeoutSeconds > 0 {
+		taskSeconds = r.Execution.TaskTimeoutSeconds
+	}
+	effectiveSeconds := taskSeconds
+	if r.Execution.RunTimeoutSeconds > 0 {
+		if started, err := time.Parse(time.RFC3339Nano, r.Execution.RunStartedAt); err == nil {
+			remaining := time.Duration(r.Execution.RunTimeoutSeconds)*time.Second - startedAt.Sub(started)
+			if remaining < 0 {
+				remaining = 0
+			}
+			if remaining/time.Second < time.Duration(effectiveSeconds)*time.Second/time.Second {
+				effectiveSeconds = int(remaining / time.Second)
+				if effectiveSeconds == 0 && remaining > 0 {
+					effectiveSeconds = 1
+				}
+			}
+		}
+	}
+	if effectiveSeconds < 1 {
+		effectiveSeconds = 1
+	}
+	evalCtx, cancel := context.WithTimeout(ctx, time.Duration(effectiveSeconds)*time.Second)
 	defer cancel()
 
-	results, evalErr := EvaluateChecks(evalCtx, workspacePath, checks, CheckOptions{
+	results, evalErr := EvaluateChecks(evalCtx, evalWorkspace, checks, CheckOptions{
 		AllowCommands:  opts.AllowCommands,
 		MaxOutputBytes: r.Execution.MaxOutputBytes,
 		StopOnFailure:  !r.Execution.ContinueOnFailure,
@@ -226,6 +286,91 @@ func Evaluate(ctx context.Context, opts EvaluateOptions) (*Results, error) {
 	}
 	if traceErr != nil {
 		return &resultsDoc, fmt.Errorf("cannot write trace: %w", traceErr)
+	}
+
+	var agentResult *agent.Result
+	if r.AgentState != nil {
+		loaded, loadErr := LoadAgentResult(absRunDir, *r)
+		if loadErr == nil {
+			agentResult = &loaded
+		}
+	}
+	checkInputs := make([]evaluation.CheckInput, 0, len(resultsDoc.Checks))
+	for _, check := range resultsDoc.Checks {
+		checkInputs = append(checkInputs, evaluation.CheckInput{
+			ID: check.ID, Name: check.Name, Type: check.Type,
+			Status: string(check.Status), DurationMS: check.DurationMS,
+			ExitCode: check.ExitCode, Message: check.Message, Error: check.Error,
+		})
+	}
+	skillEvidence := make([]evaluation.SkillEvidence, 0)
+	model := ""
+	agentIdentity := evaluation.Identity{}
+	var agentUsage *agent.Usage
+	var agentDuration *int64
+	if agentResult != nil {
+		agentIdentity = evaluation.Identity{ID: agentResult.Adapter.ID, Version: agentResult.Adapter.Version}
+		model = agentResult.RequestedModel
+		if agentResult.ResolvedModel != "" {
+			model = agentResult.ResolvedModel
+		}
+		agentUsage = agentResult.Usage
+		if !agentResult.CompletedAt.Before(agentResult.StartedAt) {
+			d := agentResult.CompletedAt.Sub(agentResult.StartedAt).Milliseconds()
+			if d >= 0 {
+				agentDuration = &d
+			}
+		}
+		for _, skill := range agentResult.Skills {
+			skillEvidence = append(skillEvidence, evaluation.SkillEvidence{ID: skill.ID, ContentHash: skill.ContentHash, Supplied: skill.Supplied, Available: skill.Available, Discovered: skill.Discovered, Invocation: skill.Invocation})
+		}
+	}
+	if agentIdentity.ID == "" && r.AgentState != nil {
+		agentIdentity = evaluation.Identity{ID: r.AgentState.Adapter, Version: r.AgentState.AdapterVersion}
+	}
+	var submissionManifest string
+	if r.Submission != nil {
+		manifest, snapshotErr := workspace.Snapshot(filepath.Join(absRunDir, r.Submission.Directory), workspace.DefaultLimits())
+		if snapshotErr != nil {
+			cause := fmt.Errorf("cannot snapshot submission evidence: %w", snapshotErr)
+			r.Errors = append(r.Errors, RunError{Code: "submission_snapshot_failed", Message: "cannot snapshot submission workspace integrity evidence"})
+			if transErr := r.TransitionAt(StatusFailed, opts.Now()); transErr == nil {
+				_ = tracer.Append(TraceEvent{Event: EventLifecycleTransition, From: StatusEvaluating, To: StatusFailed, Status: StatusFailed})
+				_ = SaveRun(absRunDir, *r)
+			}
+			_ = closeTracer()
+			return &resultsDoc, cause
+		}
+		submissionManifest = manifest.ContentHash
+	}
+	evaluationResult, buildErr := evaluation.Build(evaluation.Options{Now: opts.Now, Input: evaluation.TaskInput{
+		BenchmarkID: r.Suite.ID, BenchmarkVersion: r.Suite.Version, TaskID: r.TaskID, DefinitionHash: r.DefinitionHash,
+		Category: string(definition.Task.Category), FixtureManifestHash: r.FixtureManifestHash,
+		SubmissionManifestHash: submissionManifest, RunStatus: evaluation.RunStatus(r.Status),
+		ResultsStatus: string(resultsDoc.Status), RunID: r.ID, Agent: agentIdentity, Model: model,
+		StartedAt: resultsDoc.StartedAt, CompletedAt: resultsDoc.CompletedAt,
+		Checks: checkInputs, CheckDefinitions: definition.Task.Evaluation.Checks,
+		Skills: skillEvidence, AgentDurationMS: agentDuration, AgentUsage: agentUsage,
+	}})
+	if buildErr != nil {
+		cause := fmt.Errorf("cannot build evaluation report: %w", buildErr)
+		r.Errors = append(r.Errors, RunError{Code: "evaluation_build_failed", Message: "cannot build evaluation evidence from complete results"})
+		if transErr := r.TransitionAt(StatusFailed, opts.Now()); transErr == nil {
+			_ = tracer.Append(TraceEvent{Event: EventLifecycleTransition, From: StatusEvaluating, To: StatusFailed, Status: StatusFailed})
+			_ = SaveRun(absRunDir, *r)
+		}
+		_ = closeTracer()
+		return &resultsDoc, cause
+	}
+	if writeErr := evaluation.WriteEvaluationAtomically(absRunDir, evaluationResult); writeErr != nil {
+		cause := fmt.Errorf("cannot write evaluation report: %w", writeErr)
+		r.Errors = append(r.Errors, RunError{Code: "evaluation_persistence_failed", Message: "cannot persist evaluation evidence and hash"})
+		if transErr := r.TransitionAt(StatusFailed, opts.Now()); transErr == nil {
+			_ = tracer.Append(TraceEvent{Event: EventLifecycleTransition, From: StatusEvaluating, To: StatusFailed, Status: StatusFailed})
+			_ = SaveRun(absRunDir, *r)
+		}
+		_ = closeTracer()
+		return &resultsDoc, cause
 	}
 	return &resultsDoc, nil
 }

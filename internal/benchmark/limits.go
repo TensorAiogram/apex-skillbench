@@ -21,6 +21,9 @@ const MaxDescriptionLength = 2000
 // MaxInstructionBytes is the maximum size of a task's instructions.
 const MaxInstructionBytes = 32 << 10
 
+// MaxAgentPromptBytes is the maximum size of a task's reproducible agent prompt.
+const MaxAgentPromptBytes = 16 << 10
+
 // MaxOutcomes is the maximum number of expected outcomes per task.
 const MaxOutcomes = 20
 
@@ -29,6 +32,9 @@ const MaxOutcomeBytes = 512
 
 // MaxChecks is the maximum number of evaluation checks per task.
 const MaxChecks = 30
+
+// MaxCheckWeight is the maximum configured integer weight for one check.
+const MaxCheckWeight = 1_000_000
 
 // MaxArgv is the maximum number of arguments in a command check.
 const MaxArgv = 64

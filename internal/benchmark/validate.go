@@ -102,6 +102,9 @@ func (v *validator) task(t Task, field string) {
 	if t.Workspace != nil {
 		v.fixture(joinField(field, "workspace.fixture"), t.Workspace.Fixture)
 	}
+	if t.Agent != nil {
+		v.agentPrompt(joinField(field, "agent.prompt"), t.Agent.Prompt)
+	}
 	v.outcomes(joinField(field, "expected.outcomes"), t.Expected.Outcomes)
 	v.checks(joinField(field, "evaluation.checks"), t.Evaluation.Checks)
 	v.timeout(joinField(field, "timeout_seconds"), t.TimeoutSeconds)
@@ -195,6 +198,19 @@ func (v *validator) fixture(field, fixture string) {
 	v.issues = append(v.issues, checkRelativePath(field, fixture)...)
 }
 
+func (v *validator) agentPrompt(field, prompt string) {
+	if strings.TrimSpace(prompt) == "" {
+		v.error(RuleRequiredMissing, field, "agent.prompt is required when the agent block is present",
+			"Provide the exact, reproducible prompt for the agent adapter. Do not rely on description or input.instructions.")
+		return
+	}
+	if len(prompt) > MaxAgentPromptBytes {
+		v.error(RuleTooLong, field,
+			fmt.Sprintf("agent prompt is %d bytes; the maximum is %d", len(prompt), MaxAgentPromptBytes),
+			"Keep the reproducible prompt concise and move reference material into the fixture or a Skill.")
+	}
+}
+
 func (v *validator) outcomes(field string, outcomes []string) {
 	switch {
 	case len(outcomes) == 0:
@@ -237,6 +253,11 @@ func (v *validator) checks(field string, checks []Check) {
 
 func (v *validator) check(c Check, field string) {
 	v.optionalText(joinField(field, "name"), c.Name, MaxNameLength)
+	if c.Weight < 0 {
+		v.error(RuleOutOfRange, joinField(field, "weight"), "weight must not be negative", "Use a weight from 0 to 1000000, or omit it.")
+	} else if c.Weight > MaxCheckWeight {
+		v.error(RuleOutOfRange, joinField(field, "weight"), fmt.Sprintf("weight %d exceeds %d", c.Weight, MaxCheckWeight), "Use a smaller integer weight.")
+	}
 	switch c.Type {
 	case CheckCommand:
 		v.commandCheck(c, field)

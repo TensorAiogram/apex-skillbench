@@ -91,6 +91,59 @@ func TestValidateCheckUsesSharedRules(t *testing.T) {
 	}
 }
 
+func TestValidateCheckWeight(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		weight int
+		valid  bool
+	}{
+		{"omitted", 0, true},
+		{"positive", 3, true},
+		{"negative", -1, false},
+		{"too large", MaxCheckWeight + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c := Check{Type: CheckFileExists, Path: "result.txt", Weight: tc.weight}
+			got := ValidateCheck(c)
+			hasError := false
+			for _, finding := range got {
+				if finding.Severity == findings.SeverityError {
+					hasError = true
+				}
+			}
+			if tc.valid == hasError {
+				t.Fatalf("weight %d findings=%+v", tc.weight, got)
+			}
+		})
+	}
+}
+
+func TestValidateCheckWeightBoundaries(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		weight    int
+		wantValid bool
+	}{
+		{"omitted", 0, true},
+		{"positive", 3, true},
+		{"negative", -1, false},
+		{"too large", MaxCheckWeight + 1, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := ValidateCheck(Check{Type: CheckFileExists, Path: "result.txt", Weight: tc.weight})
+			hasError := false
+			for _, finding := range got {
+				if finding.Severity == findings.SeverityError {
+					hasError = true
+				}
+			}
+			if tc.wantValid == hasError {
+				t.Fatalf("weight %d findings=%+v", tc.weight, got)
+			}
+		})
+	}
+}
+
 func TestValidateCheckShellIsWarningOnly(t *testing.T) {
 	got := ValidateCheck(Check{Type: CheckCommand, Argv: []string{"sh", "-c", "true"}})
 	var shellWarning bool

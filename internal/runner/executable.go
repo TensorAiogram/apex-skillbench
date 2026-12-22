@@ -84,6 +84,24 @@ func resolveExecutable(workspaceDir, name string) (string, error) {
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) || filepath.IsAbs(rel) {
 			return "", fmt.Errorf("relative executable path %q escapes the workspace", name)
 		}
+		cur := absWorkspace
+		for _, part := range strings.Split(rel, string(filepath.Separator)) {
+			cur = filepath.Join(cur, part)
+			info, statErr := os.Lstat(cur)
+			if statErr != nil {
+				return "", fmt.Errorf("cannot inspect relative executable path %q: %v", name, statErr)
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				return "", fmt.Errorf("relative executable path %q contains a symbolic link", name)
+			}
+		}
+		info, statErr := os.Stat(candidate)
+		if statErr != nil {
+			return "", fmt.Errorf("cannot inspect relative executable path %q: %v", name, statErr)
+		}
+		if !isExecutableFile(info) {
+			return "", fmt.Errorf("relative executable path %q is not an executable file", name)
+		}
 		return candidate, nil
 	}
 

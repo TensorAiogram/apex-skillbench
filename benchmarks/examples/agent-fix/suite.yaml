@@ -1,0 +1,61 @@
+# Example Agent benchmark suite: one task with a reproducible agent prompt.
+#
+# Validate without running anything:
+#   apex benchmark validate benchmarks/examples/agent-fix
+#
+# Prepare creates immutable workspace/ and editable submission/ copies:
+#   apex benchmark prepare benchmarks/examples/agent-fix --task fix-greeting
+#
+# Execute the local OpenCode agent once with explicit authorization:
+#   apex benchmark agent-run .apex/runs/<run-id> --adapter opencode --allow-agent-execution
+#
+# Evaluate submission/ with explicit command authorization:
+#   apex benchmark evaluate .apex/runs/<run-id> --allow-commands
+#
+# Agent execution and command checks are not an OS sandbox.
+
+schema_version: 1
+id: agent-fix
+name: "Agent fix"
+description: "A small Agent task whose prompt is stored in the suite."
+version: "0.1.0"
+metadata:
+  language: python
+
+tasks:
+  - id: fix-greeting
+    name: "Fix the greeting function"
+    description: "An Agent task that repairs a formatting bug in greeting.py."
+    category: bug_fix
+    difficulty: easy
+    tags:
+      - python
+      - agent
+    timeout_seconds: 180
+    input:
+      instructions: "greeting.py formats a greeting without the comma and exclamation mark expected by test_greeting.py. Fix the function so the tests pass."
+    workspace:
+      fixture: fixtures/fix-greeting
+    agent:
+      prompt: |
+        Inspect the files in the current workspace. Fix greet() in greeting.py
+        so that test_greeting.py passes: greet("Ada") must return "Hello, Ada!".
+        Do not modify the tests and do not touch files outside this workspace.
+    expected:
+      outcomes:
+        - "greet returns a greeting with a comma and an exclamation mark"
+        - "the unit tests pass"
+    evaluation:
+      checks:
+        - name: "greeting format updated"
+          type: file_contains
+          path: greeting.py
+          text: "Hello, "
+        - name: "unit tests pass"
+          type: command
+          argv:
+            - python3
+            - -m
+            - unittest
+            - -q
+            - test_greeting

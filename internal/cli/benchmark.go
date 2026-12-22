@@ -13,12 +13,17 @@ import (
 )
 
 const (
-	benchmarkUsage         = "apex benchmark <validate|inspect|prepare|evaluate|recover> ..."
-	benchmarkValidateUsage = "apex benchmark validate <suite-path> [--json]"
-	benchmarkInspectUsage  = "apex benchmark inspect <suite-path> [--json]"
-	benchmarkPrepareUsage  = "apex benchmark prepare <suite-path> --task <task-id> [--json]"
-	benchmarkEvaluateUsage = "apex benchmark evaluate <run-path> [--allow-commands] [--json]"
-	benchmarkRecoverUsage  = "apex benchmark recover <run-path> [--json]"
+	benchmarkUsage           = "apex benchmark <validate|inspect|prepare|evaluate|evaluation|report|compare|comparison|agent-run|recover> ..."
+	benchmarkValidateUsage   = "apex benchmark validate <suite-path> [--json]"
+	benchmarkInspectUsage    = "apex benchmark inspect <suite-path> [--json]"
+	benchmarkPrepareUsage    = "apex benchmark prepare <suite-path> --task <task-id> [--json]"
+	benchmarkEvaluateUsage   = "apex benchmark evaluate <run-path> [--allow-commands] [--json]"
+	benchmarkAgentRunUsage   = "apex benchmark agent-run <run-path> --adapter opencode --allow-agent-execution [--model <model>] [--agent <profile>] [--skill <skill-dir>]... [--opencode-bin <path>] [--json]"
+	benchmarkRecoverUsage    = "apex benchmark recover <run-path> [--json]"
+	benchmarkEvaluationUsage = "apex benchmark evaluation inspect <run-path> [--json]"
+	benchmarkReportUsage     = "apex benchmark report <run-path> [--markdown|--json]"
+	benchmarkCompareUsage    = "apex benchmark compare <baseline-run> <skill-run> [--json]"
+	benchmarkComparisonUsage = "apex benchmark comparison inspect <comparison-id> [--json]"
 )
 
 func benchmarkCommand() Command {
@@ -28,7 +33,7 @@ func benchmarkCommand() Command {
 		Usage:   benchmarkUsage,
 		Run: func(ctx context.Context, env Env, args []string) error {
 			if len(args) == 0 {
-				return usagef("benchmark requires a subcommand: validate, inspect, prepare, evaluate or recover\nUsage: %s", benchmarkUsage)
+				return usagef("benchmark requires a subcommand: validate, inspect, prepare, evaluate, evaluation, report, compare, comparison, agent-run or recover\nUsage: %s", benchmarkUsage)
 			}
 			switch args[0] {
 			case "validate":
@@ -39,6 +44,16 @@ func benchmarkCommand() Command {
 				return runBenchmarkPrepare(env, args[1:])
 			case "evaluate":
 				return runBenchmarkEvaluate(ctx, env, args[1:])
+			case "agent-run":
+				return runBenchmarkAgentRun(ctx, env, args[1:])
+			case "evaluation":
+				return runBenchmarkEvaluation(env, args[1:])
+			case "report":
+				return runBenchmarkReportArtifact(env, args[1:])
+			case "compare":
+				return runBenchmarkCompare(env, args[1:])
+			case "comparison":
+				return runBenchmarkComparison(env, args[1:])
 			case "recover":
 				return runBenchmarkRecover(env, args[1:])
 			case "help", "-h", "--help":

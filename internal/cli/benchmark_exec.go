@@ -8,7 +8,11 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
+	"unicode/utf8"
 
+	"github.com/apex-skillbench/apex-skillbench/internal/agent"
+	"github.com/apex-skillbench/apex-skillbench/internal/agent/opencode"
 	"github.com/apex-skillbench/apex-skillbench/internal/config"
 	"github.com/apex-skillbench/apex-skillbench/internal/core"
 	"github.com/apex-skillbench/apex-skillbench/internal/runner"
@@ -115,6 +119,105 @@ func parseBenchmarkRecoverArgs(args []string) (benchmarkRecoverArgs, error) {
 	return out, nil
 }
 
+type benchmarkAgentRunArgs struct {
+	path                string
+	adapter             string
+	allowAgentExecution bool
+	model               string
+	agent               string
+	skills              []string
+	opencodeBin         string
+	json                bool
+	help                bool
+}
+
+// parseValueFlag parses "--name value" or "--name=value". It reports whether
+// arg matched this flag.
+func parseValueFlag(args []string, i *int, arg, name string) (value string, matched bool, err error) {
+	if arg == name {
+		if *i+1 >= len(args) || args[*i+1] == "" || strings.HasPrefix(args[*i+1], "-") {
+			return "", true, usagef("%s requires a value", name)
+		}
+		*i++
+		return args[*i], true, nil
+	}
+	if strings.HasPrefix(arg, name+"=") {
+		value = strings.TrimPrefix(arg, name+"=")
+		if value == "" {
+			return "", true, usagef("%s requires a value", name)
+		}
+		return value, true, nil
+	}
+	return "", false, nil
+}
+
+func parseBenchmarkAgentRunArgs(args []string) (benchmarkAgentRunArgs, error) {
+	var out benchmarkAgentRunArgs
+	seen := map[string]bool{}
+	setOnce := func(name, value string) error {
+		if seen[name] {
+			return usagef("%s may be given only once", name)
+		}
+		seen[name] = true
+		switch name {
+		case "--adapter":
+			out.adapter = value
+		case "--model":
+			out.model = value
+		case "--agent":
+			out.agent = value
+		case "--opencode-bin":
+			out.opencodeBin = value
+		}
+		return nil
+	}
+	for i := 0; i < len(args); i++ {
+		arg := args[i]
+		switch {
+		case arg == "--json":
+			out.json = true
+		case arg == "--allow-agent-execution":
+			out.allowAgentExecution = true
+		case arg == "-h" || arg == "--help":
+			out.help = true
+		default:
+			matchedValue := false
+			for _, name := range []string{"--adapter", "--model", "--agent", "--opencode-bin"} {
+				value, matched, err := parseValueFlag(args, &i, arg, name)
+				if !matched {
+					continue
+				}
+				matchedValue = true
+				if err != nil {
+					return out, err
+				}
+				if err := setOnce(name, value); err != nil {
+					return out, err
+				}
+				break
+			}
+			if matchedValue {
+				continue
+			}
+			if value, matched, err := parseValueFlag(args, &i, arg, "--skill"); matched {
+				if err != nil {
+					return out, err
+				}
+				out.skills = append(out.skills, value)
+				continue
+			}
+			if strings.HasPrefix(arg, "-") {
+				return out, usagef("unknown flag %q", arg)
+			}
+			if out.path != "" {
+				return out, usagef("expected exactly one run path, got %q and %q", out.path, arg)
+			}
+			out.path = arg
+		}
+	}
+	return out, nil
+}
+
 func loadProjectConfig(workDir string) (config.Config, error) {
 	path := filepath.Join(workDir, config.DirName, config.FileName)
 	info, err := os.Lstat(path)
@@ -187,9 +290,12 @@ func runBenchmarkPrepare(env Env, args []string) error {
 	ew.printf("Task:         %s\n", run.TaskID)
 	ew.printf("Run path:     %s\n", runDir)
 	ew.printf("Workspace:    %s\n", workspacePath)
+	if run.Submission != nil {
+		ew.printf("Submission:   %s\n", filepath.Join(runDir, filepath.FromSlash(run.Submission.Directory)))
+	}
 	ew.printf("Manifest:     %s\n", run.FixtureManifestHash)
 	ew.printf("Workspace files: %d (%d bytes)\n", run.Workspace.FileCount, run.Workspace.TotalBytes)
-	ew.printf("\nPreparation did not execute any benchmark commands.\n")
+	ew.printf("\nPreparation did not execute any benchmark commands or run the AI agent.\n")
 	if ew.err != nil {
 		return &core.Error{Code: core.CodeIO, Message: "cannot write output", Err: ew.err}
 	}
@@ -249,6 +355,139 @@ func runBenchmarkEvaluate(ctx context.Context, env Env, args []string) error {
 	return exitError{code: core.ExitFailure}
 }
 
+func resolveOpencodeBinary(workDir, bin string) string {
+	if bin == "" || filepath.IsAbs(bin) || !strings.ContainsAny(bin, `/\`) {
+		return bin
+	}
+	return resolvePath(workDir, bin)
+}
+
+func runBenchmarkAgentRun(ctx context.Context, env Env, args []string) error {
+	opts, err := parseBenchmarkAgentRunArgs(args)
+	if err != nil {
+		return err
+	}
+	if opts.help {
+		fmt.Fprintf(env.Stdout, "Usage: %s\n", benchmarkAgentRunUsage)
+		return nil
+	}
+	if opts.path == "" {
+		return usagef("missing run path\nUsage: %s", benchmarkAgentRunUsage)
+	}
+	if opts.adapter == "" {
+		return usagef("missing --adapter <id>\nUsage: %s", benchmarkAgentRunUsage)
+	}
+	if opts.adapter != opencode.AdapterID {
+		return usagef("unsupported agent adapter %q; supported adapters: %s", opts.adapter, opencode.AdapterID)
+	}
+	if !opts.allowAgentExecution {
+		return fmt.Errorf("refusing to run agent: %w: pass --allow-agent-execution to authorize local AI agent execution (this is not a sandbox)", runner.ErrAgentUnauthorized)
+	}
+
+	runPath := resolvePath(env.WorkDir, opts.path)
+	info, statErr := os.Stat(runPath)
+	if statErr == nil && !info.IsDir() && filepath.Base(runPath) == runner.RunFileName {
+		runPath = filepath.Dir(runPath)
+	}
+
+	fmt.Fprintln(env.Stderr, "WARNING: --allow-agent-execution runs the local OpenCode CLI as your user account.")
+	fmt.Fprintln(env.Stderr, "         OpenCode is NOT sandboxed by the operating system. The per-run profile denies shell, web, subagents, external directories, and unlisted Skills, but the process still runs with your user permissions.")
+	fmt.Fprintln(env.Stderr, "         Provider credentials from your environment may be used by OpenCode for model access; APEX does not write them to reports or traces.")
+	fmt.Fprintln(env.Stderr, "         Review the task, fixture, and any supplied Skills before continuing.")
+
+	skillPaths := make([]string, 0, len(opts.skills))
+	for _, raw := range opts.skills {
+		skillPaths = append(skillPaths, resolvePath(env.WorkDir, raw))
+	}
+	adapter := opencode.New(opencode.Options{Binary: resolveOpencodeBinary(env.WorkDir, opts.opencodeBin)})
+	res, run, err := runner.RunAgent(ctx, runner.AgentRunOptions{
+		RunDir:              runPath,
+		Adapter:             adapter,
+		AllowAgentExecution: true,
+		Model:               opts.model,
+		Agent:               opts.agent,
+		SkillPaths:          skillPaths,
+	})
+	if err != nil {
+		return err
+	}
+
+	if opts.json {
+		if err := writeJSON(env.Stdout, res); err != nil {
+			return &core.Error{Code: core.CodeIO, Message: "cannot write report", Err: err}
+		}
+	} else {
+		if err := renderBenchmarkAgentResult(env.Stdout, run, res); err != nil {
+			return &core.Error{Code: core.CodeIO, Message: "cannot write output", Err: err}
+		}
+	}
+	if res.Status != agent.StatusCompleted {
+		return exitError{code: core.ExitFailure}
+	}
+	return nil
+}
+
+func renderBenchmarkAgentResult(w io.Writer, run *runner.Run, res *agent.Result) error {
+	ew := &errWriter{w: w}
+	status := res.Status
+	if run != nil && run.AgentState != nil {
+		status = string(run.AgentState.Status)
+	}
+	ew.printf("Run ID:        %s\n", run.ID)
+	ew.printf("Task:          %s\n", run.TaskID)
+	ew.printf("Agent status:  %s\n", strings.ToUpper(status))
+	ew.printf("Adapter:       %s %s\n", res.Adapter.ID, valueOrDash(res.Adapter.Version))
+	ew.printf("Requested model: %s\n", valueOrDash(res.RequestedModel))
+	ew.printf("Resolved model:  %s\n", valueOrDash(res.ResolvedModel))
+	ew.printf("Session ID:    %s\n", valueOrDash(res.SessionID))
+	if res.ExitCode != nil {
+		ew.printf("Exit code:     %d\n", *res.ExitCode)
+	} else {
+		ew.printf("Exit code:     -\n")
+	}
+	ew.printf("Started:       %s\n", res.StartedAt.UTC().Format(time.RFC3339))
+	ew.printf("Completed:     %s\n", res.CompletedAt.UTC().Format(time.RFC3339))
+	if len(res.Skills) == 0 {
+		ew.printf("Skills:        none\n")
+	} else {
+		ew.printf("Skills (%d):\n", len(res.Skills))
+		for _, s := range res.Skills {
+			discovered := "unknown"
+			if s.Discovered != nil {
+				discovered = fmt.Sprintf("%t", *s.Discovered)
+			}
+			ew.printf("  %-24s supplied=%t available=%t discovered=%s invocation=%s hash=%s\n",
+				s.ID, s.Supplied, s.Available, discovered, s.Invocation, s.ContentHash)
+		}
+	}
+	if res.Usage != nil {
+		usage := fmt.Sprintf("input=%d output=%d", res.Usage.InputTokens, res.Usage.OutputTokens)
+		if res.Usage.ReasoningTokens != nil {
+			usage += fmt.Sprintf(" reasoning=%d", *res.Usage.ReasoningTokens)
+		}
+		if res.Usage.CacheReadTokens != nil {
+			usage += fmt.Sprintf(" cache_read=%d", *res.Usage.CacheReadTokens)
+		}
+		if res.Usage.CacheWriteTokens != nil {
+			usage += fmt.Sprintf(" cache_write=%d", *res.Usage.CacheWriteTokens)
+		}
+		if res.Usage.TotalCostUSD != nil {
+			usage += fmt.Sprintf(" cost_usd=%g", *res.Usage.TotalCostUSD)
+		}
+		ew.printf("Usage:         %s\n", usage)
+	} else {
+		ew.printf("Usage:         unavailable\n")
+	}
+	if res.FinalResponse != "" {
+		ew.printf("\nFinal response%s:\n%s\n", map[bool]string{true: " (truncated)"}[res.FinalResponseTruncated], res.FinalResponse)
+	}
+	if res.Error != nil {
+		ew.printf("Error:         %s: %s\n", res.Error.Code, res.Error.Message)
+	}
+	ew.printf("\nAgent execution is not sandboxed. The OpenCode profile permissions are enforced by OpenCode itself, not by the operating system.\n")
+	return ew.err
+}
+
 func runBenchmarkRecover(env Env, args []string) error {
 	opts, err := parseBenchmarkRecoverArgs(args)
 	if err != nil {
@@ -283,18 +522,27 @@ func runBenchmarkRecover(env Env, args []string) error {
 	ew.printf("Status:   %s\n", r.Status)
 	ew.printf("Run path: %s\n", runPath)
 	reported := false
-	for _, e := range r.Errors {
-		if e.Code == "evaluation_interrupted" {
-			ew.printf("Error:    %s\n", e.Code)
-			ew.printf("Detail:   %s\n", e.Message)
-			reported = true
+	for _, code := range []string{"agent_execution_interrupted", "evaluation_interrupted"} {
+		for _, e := range r.Errors {
+			if e.Code == code {
+				ew.printf("Error:    %s\n", e.Code)
+				ew.printf("Detail:   %s\n", e.Message)
+				reported = true
+				break
+			}
+		}
+		if reported {
 			break
 		}
 	}
 	if !reported {
-		ew.printf("Error:    evaluation_interrupted\n")
+		for _, e := range r.Errors {
+			ew.printf("Error:    %s\n", e.Code)
+			ew.printf("Detail:   %s\n", e.Message)
+			break
+		}
 	}
-	ew.printf("\nRecovery did not execute checks or discard existing results and trace data.\n")
+	ew.printf("\nRecovery did not execute checks, rerun an agent, or discard existing results and trace data.\n")
 	if ew.err != nil {
 		return &core.Error{Code: core.CodeIO, Message: "cannot write output", Err: ew.err}
 	}
@@ -341,7 +589,11 @@ func renderBenchmarkResults(w io.Writer, results *runner.Results) error {
 func excerpt(s string) string {
 	const limit = 512
 	if len(s) > limit {
-		s = s[:limit] + "..."
+		s = s[:limit]
+		for len(s) > 0 && !utf8.ValidString(s) {
+			s = s[:len(s)-1]
+		}
+		s += "..."
 	}
 	return fmt.Sprintf("%q", s)
 }

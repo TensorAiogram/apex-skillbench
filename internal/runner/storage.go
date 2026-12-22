@@ -223,6 +223,8 @@ const (
 	EventEvaluationStarted   = "evaluation_started"
 	EventCheckCompleted      = "check_completed"
 	EventEvaluationFinished  = "evaluation_finished"
+	EventAgentStarted        = "agent_started"
+	EventAgentFinished       = "agent_finished"
 )
 
 // TraceEvent is one ordered entry in trace.jsonl. It intentionally records no
@@ -244,6 +246,9 @@ type TraceEvent struct {
 	FileCount       int                 `json:"file_count,omitempty"`
 	TotalBytes      int64               `json:"total_bytes,omitempty"`
 	Summary         *Summary            `json:"summary,omitempty"`
+	Adapter         string              `json:"adapter,omitempty"`
+	AgentStatus     AgentStatus         `json:"agent_status,omitempty"`
+	AgentErrorCode  string              `json:"agent_error_code,omitempty"`
 }
 
 // ReadTrace reads and validates an ordered trace file. The total file size,

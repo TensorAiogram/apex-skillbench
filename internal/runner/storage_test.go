@@ -96,6 +96,52 @@ func TestValidateRunRejectsBadMetadata(t *testing.T) {
 	}
 }
 
+func TestValidateRunAgentResultHash(t *testing.T) {
+	r := sampleRun()
+	now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+	r.Files.AgentResult = AgentResultFileName
+	r.Submission = &SubmissionInfo{
+		Directory: SubmissionDirName, InitialManifestHash: r.FixtureManifestHash,
+	}
+	r.AgentState = &AgentState{
+		Status: AgentCompleted, Adapter: "fake-agent", AdapterVersion: "1.0.0",
+		StartedAt: now, CompletedAt: &now, ResultFile: AgentResultFileName,
+		ResultHash: strings.Repeat("c", 64),
+	}
+	if err := ValidateRun(r); err != nil {
+		t.Fatalf("valid result hash rejected: %v", err)
+	}
+	for name, mutate := range map[string]func(*Run){
+		"malformed hash":          func(r *Run) { r.AgentState.ResultHash = "bad" },
+		"missing completed hash":  func(r *Run) { r.AgentState.ResultHash = "" },
+		"missing result file":     func(r *Run) { r.AgentState.ResultFile = "" },
+		"missing run result file": func(r *Run) { r.Files.AgentResult = "" },
+		"completed with error": func(r *Run) {
+			r.AgentState.Error = &RunError{Code: "provider_error", Message: "failed"}
+		},
+		"failed without error": func(r *Run) { r.AgentState.Status = AgentFailed },
+	} {
+		t.Run(name, func(t *testing.T) {
+			copy := r
+			state := *r.AgentState
+			copy.AgentState = &state
+			mutate(&copy)
+			if err := ValidateRun(copy); !errors.Is(err, ErrRunInvalid) {
+				t.Fatalf("ValidateRun = %v, want ErrRunInvalid", err)
+			}
+		})
+	}
+	interrupted := r
+	interruptedState := *r.AgentState
+	interrupted.AgentState = &interruptedState
+	interrupted.AgentState.Status = AgentFailed
+	interrupted.AgentState.ResultHash = ""
+	interrupted.AgentState.Error = &RunError{Code: "agent_execution_interrupted", Message: "interrupted"}
+	if err := ValidateRun(interrupted); err != nil {
+		t.Fatalf("valid interrupted recovery representation rejected: %v", err)
+	}
+}
+
 func TestRunPersistenceRoundTrip(t *testing.T) {
 	dir := t.TempDir()
 	want := sampleRun()

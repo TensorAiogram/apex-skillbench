@@ -1,10 +1,12 @@
 // Package runner implements the local benchmark execution foundation: run
-// lifecycle, filesystem-backed run storage, workspace preparation, and the
-// deterministic evaluation engine.
+// lifecycle, filesystem-backed run storage, workspace preparation, deterministic
+// evaluation, and orchestration of a provider-neutral Agent Adapter for tasks
+// that define an agent prompt.
 //
-// The package does not integrate any AI agent or language model. Command checks
-// execute arbitrary local code with the permissions of the current user; they
-// require explicit authorization and are not a security sandbox.
+// The package itself does not call any language model; adapters live in their
+// own packages. Authorized agent executions and command checks run local code
+// with the permissions of the current user. They require explicit authorization
+// and are not a security sandbox.
 package runner
 
 import (
@@ -32,12 +34,16 @@ const (
 
 // Storage file names inside a run directory.
 const (
-	RunFileName        = "run.json"
-	ResultsFileName    = "results.json"
-	ManifestFileName   = "manifest.json"
-	DefinitionFileName = "definition.json"
-	TraceFileName      = "trace.jsonl"
-	WorkspaceDirName   = "workspace"
+	RunFileName         = "run.json"
+	ResultsFileName     = "results.json"
+	ManifestFileName    = "manifest.json"
+	DefinitionFileName  = "definition.json"
+	TraceFileName       = "trace.jsonl"
+	WorkspaceDirName    = "workspace"
+	SubmissionDirName   = "submission"
+	AgentResultFileName = "agent-result.json"
+	EvaluationFileName  = "evaluation.json"
+	ComparisonFileName  = "comparison.json"
 )
 
 // Resource bounds for evaluation metadata and command output. MaxTimeoutSeconds
@@ -75,7 +81,35 @@ var (
 	ErrResultsAlreadyPresent = errors.New("run already has results")
 	ErrRunInterrupted        = errors.New("run evaluation was interrupted")
 	ErrRunNotInterrupted     = errors.New("run is not an interrupted evaluation")
+	ErrAgentUnauthorized     = errors.New("agent execution is not authorized")
+	ErrAgentTaskMissing      = errors.New("task has no agent definition")
+	ErrAgentAlreadyRun       = errors.New("run already has an agent execution state")
+	ErrAgentNotCompleted     = errors.New("agent execution has not completed successfully")
+	ErrAgentInterrupted      = errors.New("agent execution was interrupted")
+	ErrSkillIntegrity        = errors.New("mounted Skill integrity verification failed")
 )
+
+// Agent execution states are persisted separately from the existing run
+// lifecycle so READY remains the lifecycle state before evaluation.
+type AgentStatus string
+
+const (
+	AgentRunning   AgentStatus = "running"
+	AgentCompleted AgentStatus = "completed"
+	AgentFailed    AgentStatus = "failed"
+	AgentTimedOut  AgentStatus = "timed_out"
+	AgentCancelled AgentStatus = "cancelled"
+)
+
+// ValidAgentStatus reports whether s is a known agent execution state.
+func ValidAgentStatus(s AgentStatus) bool {
+	switch s {
+	case AgentRunning, AgentCompleted, AgentFailed, AgentTimedOut, AgentCancelled:
+		return true
+	default:
+		return false
+	}
+}
 
 // Status is the lifecycle state of a Run.
 type Status string
@@ -166,11 +200,36 @@ type SuiteIdentity struct {
 	Version string `json:"version,omitempty"`
 }
 
-// SkillIdentity identifies an Agent Skill when one is bound to a run. Phase 4B
-// defines the field for extension but never fabricates a binding.
+// SkillIdentity identifies an Agent Skill bound to a run and its validated
+// content hash.
 type SkillIdentity struct {
 	ID          string `json:"id"`
 	ContentHash string `json:"content_hash"`
+}
+
+// SubmissionInfo describes the editable submission workspace created for an
+// Agent task. InitialManifestHash records the verified initial copy; the
+// submission may change during agent execution.
+type SubmissionInfo struct {
+	Directory           string `json:"directory"`
+	SourceFixture       string `json:"source_fixture,omitempty"`
+	FileCount           int    `json:"file_count"`
+	TotalBytes          int64  `json:"total_bytes"`
+	InitialManifestHash string `json:"initial_manifest_hash"`
+}
+
+// AgentState is the explicit persisted state of the single agent execution for
+// a run. It never changes the existing lifecycle state model.
+type AgentState struct {
+	Status         AgentStatus     `json:"status"`
+	Adapter        string          `json:"adapter"`
+	AdapterVersion string          `json:"adapter_version,omitempty"`
+	StartedAt      time.Time       `json:"started_at"`
+	CompletedAt    *time.Time      `json:"completed_at,omitempty"`
+	ResultFile     string          `json:"result_file,omitempty"`
+	ResultHash     string          `json:"result_sha256,omitempty"`
+	Skills         []SkillIdentity `json:"skills,omitempty"`
+	Error          *RunError       `json:"error,omitempty"`
 }
 
 // WorkspaceInfo describes the prepared workspace using relative paths.
@@ -184,17 +243,21 @@ type WorkspaceInfo struct {
 
 // ExecutionConfig records the bounds used while evaluating a run.
 type ExecutionConfig struct {
-	TimeoutSeconds    int   `json:"timeout_seconds"`
-	MaxOutputBytes    int64 `json:"max_output_bytes"`
-	ContinueOnFailure bool  `json:"continue_on_failure"`
+	TimeoutSeconds     int    `json:"timeout_seconds"` // Effective task deadline; legacy compatibility field.
+	TaskTimeoutSeconds int    `json:"task_timeout_seconds,omitempty"`
+	RunTimeoutSeconds  int    `json:"run_timeout_seconds,omitempty"`
+	RunStartedAt       string `json:"run_started_at,omitempty"`
+	MaxOutputBytes     int64  `json:"max_output_bytes"`
+	ContinueOnFailure  bool   `json:"continue_on_failure"`
 }
 
 // RunFiles names the storage files inside a run directory.
 type RunFiles struct {
-	Definition string `json:"definition"`
-	Manifest   string `json:"manifest"`
-	Results    string `json:"results"`
-	Trace      string `json:"trace"`
+	Definition  string `json:"definition"`
+	Manifest    string `json:"manifest"`
+	Results     string `json:"results"`
+	AgentResult string `json:"agent_result,omitempty"`
+	Trace       string `json:"trace"`
 }
 
 // RunError is a structured run-level error.
@@ -212,6 +275,9 @@ type Run struct {
 	Suite               SuiteIdentity   `json:"suite"`
 	TaskID              string          `json:"task_id"`
 	Skill               *SkillIdentity  `json:"skill,omitempty"`
+	Skills              []SkillIdentity `json:"skills,omitempty"`
+	Submission          *SubmissionInfo `json:"submission,omitempty"`
+	AgentState          *AgentState     `json:"agent_state,omitempty"`
 	FixtureManifestHash string          `json:"fixture_manifest_hash"`
 	DefinitionHash      string          `json:"definition_hash"`
 	CreatedAt           time.Time       `json:"created_at"`
@@ -335,6 +401,15 @@ func ValidateDefinition(d TaskDefinition) error {
 			return fmt.Errorf("%w: checks[%d]: %v", ErrRunInvalid, i, err)
 		}
 	}
+	if d.Task.Agent != nil {
+		prompt := d.Task.Agent.Prompt
+		if strings.TrimSpace(prompt) == "" {
+			return fmt.Errorf("%w: agent prompt is required", ErrRunInvalid)
+		}
+		if len(prompt) > benchmark.MaxAgentPromptBytes {
+			return fmt.Errorf("%w: agent prompt exceeds %d bytes", ErrRunInvalid, benchmark.MaxAgentPromptBytes)
+		}
+	}
 	return nil
 }
 
@@ -384,6 +459,12 @@ func ValidateRun(r Run) error {
 		return fmt.Errorf("%w: negative workspace totals", ErrRunInvalid)
 	case r.Execution.TimeoutSeconds < 1 || r.Execution.TimeoutSeconds > MaxTimeoutSeconds:
 		return fmt.Errorf("%w: timeout_seconds out of range", ErrRunInvalid)
+	case r.Execution.TaskTimeoutSeconds < 0 || r.Execution.TaskTimeoutSeconds > benchmark.MaxTimeoutSeconds:
+		return fmt.Errorf("%w: task_timeout_seconds out of range", ErrRunInvalid)
+	case r.Execution.RunTimeoutSeconds < 0 || r.Execution.RunTimeoutSeconds > MaxTimeoutSeconds:
+		return fmt.Errorf("%w: run_timeout_seconds out of range", ErrRunInvalid)
+	case r.Execution.RunStartedAt != "" && func() bool { _, err := time.Parse(time.RFC3339Nano, r.Execution.RunStartedAt); return err != nil }():
+		return fmt.Errorf("%w: invalid run_started_at", ErrRunInvalid)
 	case r.Execution.MaxOutputBytes < 1 || r.Execution.MaxOutputBytes > MaxOutputBytesLimit:
 		return fmt.Errorf("%w: max_output_bytes out of range", ErrRunInvalid)
 	case !validRelative(r.Files.Definition):
@@ -408,5 +489,120 @@ func ValidateRun(r Run) error {
 			return fmt.Errorf("%w: invalid skill identity", ErrRunInvalid)
 		}
 	}
+	seenSkills := make(map[string]bool)
+	for _, s := range r.Skills {
+		if !validIdentifier(s.ID, benchmark.MaxIDLength) || !isDigest(s.ContentHash) {
+			return fmt.Errorf("%w: invalid skill identity", ErrRunInvalid)
+		}
+		if seenSkills[s.ID] {
+			return fmt.Errorf("%w: duplicate skill identity %q", ErrRunInvalid, s.ID)
+		}
+		seenSkills[s.ID] = true
+	}
+	if r.Submission != nil {
+		if r.Submission.Directory != SubmissionDirName {
+			return fmt.Errorf("%w: submission directory must be %q", ErrRunInvalid, SubmissionDirName)
+		}
+		if r.Submission.SourceFixture != "" && !validRelative(r.Submission.SourceFixture) {
+			return fmt.Errorf("%w: invalid submission source fixture", ErrRunInvalid)
+		}
+		if r.Submission.FileCount < 0 || r.Submission.TotalBytes < 0 {
+			return fmt.Errorf("%w: negative submission totals", ErrRunInvalid)
+		}
+		if !isDigest(r.Submission.InitialManifestHash) {
+			return fmt.Errorf("%w: invalid submission initial manifest hash", ErrRunInvalid)
+		}
+	}
+	if r.AgentState != nil {
+		a := r.AgentState
+		if !ValidAgentStatus(a.Status) {
+			return fmt.Errorf("%w: unknown agent status %q", ErrRunInvalid, a.Status)
+		}
+		if !validIdentifier(a.Adapter, benchmark.MaxIDLength) {
+			return fmt.Errorf("%w: invalid agent adapter id %q", ErrRunInvalid, a.Adapter)
+		}
+		if a.AdapterVersion != "" && (len(a.AdapterVersion) > 64 || hasControlChars(a.AdapterVersion)) {
+			return fmt.Errorf("%w: invalid agent adapter version", ErrRunInvalid)
+		}
+		if a.StartedAt.IsZero() {
+			return fmt.Errorf("%w: agent started_at is required", ErrRunInvalid)
+		}
+		if r.Submission == nil || r.Files.AgentResult != AgentResultFileName || a.ResultFile != AgentResultFileName {
+			return fmt.Errorf("%w: agent state requires canonical submission and result paths", ErrRunInvalid)
+		}
+		if a.Status == AgentRunning {
+			if a.CompletedAt != nil || a.ResultHash != "" || a.Error != nil {
+				return fmt.Errorf("%w: running agent state contains terminal result metadata", ErrRunInvalid)
+			}
+		} else {
+			if a.CompletedAt == nil || a.CompletedAt.Before(a.StartedAt) {
+				return fmt.Errorf("%w: terminal agent state requires a valid completed_at", ErrRunInvalid)
+			}
+			if a.Status == AgentCompleted && a.Error != nil {
+				return fmt.Errorf("%w: completed agent state must not contain an error", ErrRunInvalid)
+			}
+			if a.Status != AgentCompleted && a.Error == nil {
+				return fmt.Errorf("%w: unsuccessful agent state requires an error", ErrRunInvalid)
+			}
+			interruptedRecovery := a.Status == AgentFailed && a.Error != nil && a.Error.Code == "agent_execution_interrupted"
+			if a.ResultHash == "" && !interruptedRecovery {
+				return fmt.Errorf("%w: terminal agent state requires result_sha256", ErrRunInvalid)
+			}
+		}
+		if a.ResultHash != "" && (!isDigest(a.ResultHash) || a.ResultFile != AgentResultFileName) {
+			return fmt.Errorf("%w: invalid agent result SHA-256", ErrRunInvalid)
+		}
+		seen := make(map[string]bool)
+		for _, s := range a.Skills {
+			if !validIdentifier(s.ID, benchmark.MaxIDLength) || !isDigest(s.ContentHash) {
+				return fmt.Errorf("%w: invalid agent skill identity", ErrRunInvalid)
+			}
+			if seen[s.ID] {
+				return fmt.Errorf("%w: duplicate agent skill identity %q", ErrRunInvalid, s.ID)
+			}
+			seen[s.ID] = true
+		}
+		if !sameSkillIdentities(r.Skills, a.Skills) {
+			return fmt.Errorf("%w: run and agent-state Skill sets disagree", ErrRunInvalid)
+		}
+		if len(r.Skills) == 1 {
+			if r.Skill == nil || *r.Skill != r.Skills[0] {
+				return fmt.Errorf("%w: legacy Skill identity disagrees with mounted Skill set", ErrRunInvalid)
+			}
+		} else if r.Skill != nil {
+			return fmt.Errorf("%w: legacy Skill identity must be absent unless exactly one Skill is mounted", ErrRunInvalid)
+		}
+		if a.Error != nil {
+			if a.Error.Code == "" || len(a.Error.Code) > 64 || a.Error.Message == "" || len(a.Error.Message) > 4096 {
+				return fmt.Errorf("%w: invalid agent error", ErrRunInvalid)
+			}
+		}
+	}
+	if r.Files.AgentResult != "" {
+		if !validRelative(r.Files.AgentResult) || r.Files.AgentResult != AgentResultFileName {
+			return fmt.Errorf("%w: invalid agent result file %q", ErrRunInvalid, r.Files.AgentResult)
+		}
+	}
 	return nil
+}
+
+func sameSkillIdentities(a, b []SkillIdentity) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasControlChars(s string) bool {
+	for _, r := range s {
+		if r < 0x20 || r == 0x7f {
+			return true
+		}
+	}
+	return false
 }

@@ -110,9 +110,11 @@ func Prepare(opts PrepareOptions) (*Run, error) {
 		fixtureAbs = filepath.Join(root, filepath.FromSlash(fixtureRel))
 	}
 
-	timeoutSeconds := opts.Config.Runner.TimeoutSeconds
-	if task.TimeoutSeconds > 0 {
-		timeoutSeconds = task.TimeoutSeconds
+	runTimeoutSeconds := opts.Config.Runner.TimeoutSeconds
+	taskTimeoutSeconds := task.TimeoutSeconds
+	timeoutSeconds := runTimeoutSeconds
+	if taskTimeoutSeconds > 0 {
+		timeoutSeconds = taskTimeoutSeconds
 	}
 	now := opts.Now().UTC()
 
@@ -169,9 +171,12 @@ func Prepare(opts PrepareOptions) (*Run, error) {
 			ManifestFile:  ManifestFileName,
 		},
 		Execution: ExecutionConfig{
-			TimeoutSeconds:    timeoutSeconds,
-			MaxOutputBytes:    opts.Config.Runner.MaxOutputBytes,
-			ContinueOnFailure: true,
+			TimeoutSeconds:     timeoutSeconds,
+			TaskTimeoutSeconds: taskTimeoutSeconds,
+			RunTimeoutSeconds:  0,
+			RunStartedAt:       now.Format(time.RFC3339Nano),
+			MaxOutputBytes:     opts.Config.Runner.MaxOutputBytes,
+			ContinueOnFailure:  true,
 		},
 		Files: RunFiles{
 			Definition: DefinitionFileName,
@@ -179,6 +184,9 @@ func Prepare(opts PrepareOptions) (*Run, error) {
 			Results:    ResultsFileName,
 			Trace:      TraceFileName,
 		},
+	}
+	if task.Agent != nil {
+		r.Files.AgentResult = AgentResultFileName
 	}
 
 	tracer, err := OpenTraceWriter(filepath.Join(runDir, r.Files.Trace), opts.Now)
@@ -227,6 +235,33 @@ func Prepare(opts PrepareOptions) (*Run, error) {
 	}
 	if err := writeFileAtomic(filepath.Join(runDir, r.Files.Manifest), manifestData, 0o644); err != nil {
 		return failWithTrace(fmt.Errorf("cannot write manifest: %w", err))
+	}
+
+	if task.Agent != nil {
+		submissionPath := filepath.Join(runDir, SubmissionDirName)
+		var submissionManifest workspace.Manifest
+		if fixtureRel == "" {
+			submissionManifest, err = workspace.PrepareEmpty(submissionPath)
+		} else {
+			submissionManifest, err = workspace.Prepare(submissionPath, fixtureAbs, opts.Limits)
+		}
+		if err != nil {
+			return failWithTrace(fmt.Errorf("cannot prepare submission workspace: %w", err))
+		}
+		if err := workspace.Verify(submissionPath, submissionManifest); err != nil {
+			return failWithTrace(fmt.Errorf("submission verification after preparation failed: %w", err))
+		}
+		if submissionManifest.ContentHash != manifest.ContentHash ||
+			submissionManifest.FileCount != manifest.FileCount || submissionManifest.TotalBytes != manifest.TotalBytes {
+			return failWithTrace(fmt.Errorf("fixture changed while preparing workspace and submission copies"))
+		}
+		r.Submission = &SubmissionInfo{
+			Directory:           SubmissionDirName,
+			SourceFixture:       fixtureRel,
+			FileCount:           submissionManifest.FileCount,
+			TotalBytes:          submissionManifest.TotalBytes,
+			InitialManifestHash: submissionManifest.ContentHash,
+		}
 	}
 
 	definition := TaskDefinition{
