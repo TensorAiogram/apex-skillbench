@@ -1,0 +1,104 @@
+# Example benchmark suite: small, realistic Python maintenance tasks.
+#
+# Validate it without running anything:
+#   apex benchmark validate benchmarks/examples/python-maintenance
+#
+# Phase 4A only checks the format. Nothing in this suite is executed yet.
+
+schema_version: 1
+id: python-maintenance
+name: "Python maintenance"
+description: "A bug fix, a missing unit test, and a cleanup that must not change behavior."
+version: "0.1.0"
+metadata:
+  language: python
+
+tasks:
+  - id: fix-mean-bug
+    name: "Fix the mean function"
+    description: "Repair a function that contains two independent defects."
+    category: bug_fix
+    difficulty: easy
+    tags:
+      - python
+      - bug-fix
+    timeout_seconds: 300
+    input:
+      instructions: "The function mean in stats.py is wrong. It adds absolute values instead of the values themselves, and it raises ZeroDivisionError for an empty list. Fix both defects. mean of an empty list must raise ValueError. Keep the function name and signature unchanged."
+    workspace:
+      fixture: fixtures/fix-mean-bug
+    expected:
+      outcomes:
+        - "mean returns the arithmetic mean of a non-empty list"
+        - "mean raises ValueError for an empty list"
+    evaluation:
+      checks:
+        - name: "unit tests pass"
+          type: command
+          argv:
+            - python3
+            - -m
+            - pytest
+            - -q
+
+  - id: add-median-tests
+    name: "Add tests for median"
+    description: "Write tests for an existing function that has none."
+    category: test_implementation
+    difficulty: medium
+    tags:
+      - python
+      - testing
+    timeout_seconds: 300
+    input:
+      instructions: "stats.py defines median but has no tests. Add tests/test_median.py with tests for an odd-length list, an even-length list, and an empty list. The tests must pass. Do not modify stats.py."
+    workspace:
+      fixture: fixtures/add-median-tests
+    expected:
+      outcomes:
+        - "tests/test_median.py exists"
+        - "the new tests cover odd, even and empty inputs"
+    evaluation:
+      checks:
+        - name: "test file exists"
+          type: file_exists
+          path: tests/test_median.py
+        - name: "new tests pass"
+          type: command
+          argv:
+            - python3
+            - -m
+            - pytest
+            - -q
+            - tests/test_median.py
+
+  - id: clean-report
+    name: "Clean up the report module"
+    description: "Improve readability without changing what the program prints."
+    category: code_quality
+    difficulty: easy
+    tags:
+      - python
+      - refactor
+    timeout_seconds: 120
+    input:
+      instructions: "Clean up report.py. Remove the unused imports, give render_report a descriptive parameter name, and add a module docstring. The output of render_report must stay exactly the same."
+    workspace:
+      fixture: fixtures/clean-report
+    expected:
+      outcomes:
+        - "unused imports are removed"
+        - "render_report returns the same text as before"
+    evaluation:
+      checks:
+        - name: "output unchanged"
+          type: command
+          argv:
+            - python3
+            - -c
+            - "import report; print(report.render_report([1, 2]))"
+          expect_stdout_contains: "total=3"
+        - name: "module docstring added"
+          type: file_contains
+          path: report.py
+          text: '"""'

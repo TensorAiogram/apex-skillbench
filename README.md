@@ -12,7 +12,8 @@ claims with reproducible, objective, test-based measurements.
 |------|-------|
 | `apex version`, `apex init` (Phase 2) | Verified by the maintainer on Debian 13: `go test`, `go vet`, `gofmt`, build |
 | `apex skill validate`, `apex skill inspect` (Phase 3) | Implemented and tested in source. **Not yet compiled or run.** |
-| Benchmark commands, runner, evaluators, reports, Python protocol | Not implemented |
+| `apex benchmark validate`, `apex benchmark inspect` (Phase 4A) | Implemented and tested in source. **Not yet compiled or run.** Validation only: nothing in a suite is executed. |
+| Benchmark execution, runner, evaluators, scoring, reports, Python protocol | Not implemented |
 
 Nothing in this README describes a benchmark result. No results exist yet.
 
@@ -103,9 +104,43 @@ depend on the location of the directory or on timestamps, so the same content gi
 the same hash on any machine. The exact algorithm is defined in
 [docs/skill-format.md](docs/skill-format.md#content-hash).
 
-## Example Skills and benchmarks
+## Benchmark suites
 
-Example Skills and benchmark suites are planned and not yet included.
+A benchmark suite is a directory with a `suite.yaml` file and optional fixture
+directories. The format is documented in [docs/benchmark-format.md](docs/benchmark-format.md).
+
+An example suite with three Python maintenance tasks is in
+`benchmarks/examples/python-maintenance/`.
+
+### Validate a suite
+
+```sh
+./bin/apex benchmark validate benchmarks/examples/python-maintenance
+./bin/apex benchmark validate --json benchmarks/examples/python-maintenance
+```
+
+Exit codes are the same as for `apex skill validate`: 0 for valid or valid with
+warnings, 1 for invalid, 2 for a usage error.
+
+### Inspect a suite
+
+```sh
+./bin/apex benchmark inspect benchmarks/examples/python-maintenance
+```
+
+Shows the suite identifier, version, and tasks, followed by the validation summary.
+
+### What validation does and does not do
+
+- It reads `suite.yaml` and checks the fixture directories, without following symlinks.
+- It rejects unknown fields, so a misspelled key cannot silently change what is measured.
+- It never runs the commands that a suite lists in its checks.
+- A valid suite is well formed. It is not shown to be correct, fair, or safe to run.
+
+### Not yet available
+
+Running benchmarks, scoring, reports, and any AI-assisted evaluation are planned for
+later phases. No benchmark results exist yet.
 
 ## Security limitations
 
@@ -120,7 +155,7 @@ Full details: [docs/security-model.md](docs/security-model.md) and [SECURITY.md]
 
 1. CLI foundation and configuration (done)
 2. Skill parsing and validation (this phase, pending local verification)
-3. Benchmark format and validation
+3. Benchmark format and validation (Phase 4A, pending local verification)
 4. Deterministic local runner with timeouts
 5. Python evaluator and versioned protocol
 6. JSON and Markdown reports

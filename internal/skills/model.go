@@ -6,28 +6,31 @@
 // files from a Skill directory.
 package skills
 
-import "sort"
+import "github.com/apex-skillbench/apex-skillbench/internal/findings"
 
 // ReportSchemaVersion identifies the JSON layout of Report. Increment it for
 // any incompatible change.
 const ReportSchemaVersion = 1
 
-// Status is the overall outcome of validating a Skill directory. It describes
-// format and structure only. It is never a claim that the Skill is safe to run.
-type Status string
+// Status, Severity and Finding are shared with every validator. They are
+// aliases so existing Skill code and JSON output are unchanged.
+type Status = findings.Status
 
-// Validation statuses.
-const StatusValid Status = "valid"
-const StatusValidWarnings Status = "valid_with_warnings"
-const StatusInvalid Status = "invalid"
+// Validation statuses, re-exported from the findings package.
+const StatusValid = findings.StatusValid
+const StatusValidWarnings = findings.StatusValidWarnings
+const StatusInvalid = findings.StatusInvalid
 
 // Severity classifies a Finding.
-type Severity string
+type Severity = findings.Severity
 
-// Finding severities.
-const SeverityError Severity = "error"
-const SeverityWarning Severity = "warning"
-const SeverityInfo Severity = "info"
+// Finding severities, re-exported from the findings package.
+const SeverityError = findings.SeverityError
+const SeverityWarning = findings.SeverityWarning
+const SeverityInfo = findings.SeverityInfo
+
+// Finding is one structured validation result.
+type Finding = findings.Finding
 
 // EntryKind identifies the kind of a Skill directory entry.
 type EntryKind string
@@ -35,16 +38,6 @@ type EntryKind string
 // Entry kinds. Directories are not hashed; only files and symlinks are.
 const KindFile EntryKind = "file"
 const KindSymlink EntryKind = "symlink"
-
-// Finding is one structured validation result.
-type Finding struct {
-	RuleID      string   `json:"rule_id"`
-	Severity    Severity `json:"severity"`
-	Path        string   `json:"path"`
-	Line        int      `json:"line,omitempty"`
-	Message     string   `json:"message"`
-	Remediation string   `json:"remediation,omitempty"`
-}
 
 // Entry describes one hashed entry of a Skill directory. Paths are relative to
 // the Skill root and always use forward slashes.
@@ -89,45 +82,15 @@ type Report struct {
 
 // Counts returns the number of error and warning findings.
 func (r Report) Counts() (errorCount, warningCount int) {
-	for _, f := range r.Findings {
-		switch f.Severity {
-		case SeverityError:
-			errorCount++
-		case SeverityWarning:
-			warningCount++
-		}
-	}
-	return errorCount, warningCount
+	return findings.Counts(r.Findings)
 }
 
-func (r *Report) add(findings ...Finding) {
-	r.Findings = append(r.Findings, findings...)
+func (r *Report) add(fs ...Finding) {
+	r.Findings = append(r.Findings, fs...)
 }
 
 // finalize sorts findings into a stable order and derives the overall status.
 func (r *Report) finalize() {
-	sort.SliceStable(r.Findings, func(i, j int) bool {
-		a, b := r.Findings[i], r.Findings[j]
-		if a.Path != b.Path {
-			return a.Path < b.Path
-		}
-		if a.Line != b.Line {
-			return a.Line < b.Line
-		}
-		if a.RuleID != b.RuleID {
-			return a.RuleID < b.RuleID
-		}
-		return a.Message < b.Message
-	})
-
-	r.Status = StatusValid
-	for _, f := range r.Findings {
-		if f.Severity == SeverityError {
-			r.Status = StatusInvalid
-			return
-		}
-		if f.Severity == SeverityWarning {
-			r.Status = StatusValidWarnings
-		}
-	}
+	findings.Sort(r.Findings)
+	r.Status = findings.DeriveStatus(r.Findings)
 }

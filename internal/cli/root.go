@@ -44,6 +44,7 @@ func Commands() []Command {
 		versionCommand(),
 		initCommand(),
 		skillCommand(),
+		benchmarkCommand(),
 	}
 }
 
