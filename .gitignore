@@ -1,0 +1,26 @@
+# Build output
+/bin/
+/dist/
+
+# Go
+*.test
+*.out
+coverage.out
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+*.egg-info/
+
+# Editors / OS
+.idea/
+.vscode/
+.DS_Store
+Thumbs.db
+
+# APEX runtime output
+/reports/
+/.apex-workspaces/
