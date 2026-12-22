@@ -103,3 +103,17 @@ func assertCode(t *testing.T, err error, want core.Code) {
 		t.Fatalf("error code = %q, want %q (error: %v)", coreErr.Code, want, err)
 	}
 }
+
+func TestRunnerTimeoutCeilingIsIntentionalAndEnforced(t *testing.T) {
+	cfg := Default()
+	cfg.Runner.TimeoutSeconds = maxTimeoutSeconds
+	if err := cfg.Validate(); err != nil {
+		t.Fatalf("runner timeout at %d seconds should be accepted: %v", maxTimeoutSeconds, err)
+	}
+	cfg.Runner.TimeoutSeconds = maxTimeoutSeconds + 1
+	if err := cfg.Validate(); err == nil {
+		t.Fatalf("runner timeout above %d seconds must be rejected", maxTimeoutSeconds)
+	} else {
+		assertCode(t, err, core.CodeConfig)
+	}
+}

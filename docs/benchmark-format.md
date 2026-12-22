@@ -1,7 +1,9 @@
 # Benchmark suite format
 
-Status: schema version 1, implemented for validation and inspection in Phase 4A.
-Execution is not implemented yet.
+Status: schema version 1, implemented for validation and inspection in Phase 4A
+and for local preparation and evaluation in Phase 4B. Execution behavior, run
+storage, command authorization, and limitations are documented in
+[execution-engine.md](execution-engine.md).
 
 A benchmark suite is a directory containing `suite.yaml` and optional fixture
 directories. Fixtures are the starting files an agent works on.
@@ -66,7 +68,7 @@ the suite. Tags use the same format.
 | `workspace.fixture` | relative path | no | Fixture directory copied into the task's workspace. |
 | `expected.outcomes` | list of strings | yes | 1 to 20 items, each up to 512 bytes. |
 | `evaluation.checks` | list of checks | yes | 1 to 30 checks. |
-| `timeout_seconds` | integer | no | 1 to 3600. Omit to use the default. `0` is rejected. |
+| `timeout_seconds` | integer | no | 1 to 3600 seconds. Omit to use the configured runner timeout. `0` is rejected. |
 | `tags` | list of identifiers | no | Up to 16, with no repeats. |
 | `metadata` | mapping | no | Same rules as the top-level `metadata`. |
 
@@ -100,7 +102,8 @@ slashes. Paths must not:
 On disk, a fixture must be a real directory. Symlinks are rejected, both at the
 fixture root and inside it. A fixture that resolves outside the suite directory is
 rejected, even if its own entry is not a symlink. A fixture may hold at most 200
-files, each at most 1 MiB.
+files, each at most 1 MiB. Workspace preparation also enforces a 16 MiB total
+limit and a maximum path depth of 8 components.
 
 ## Rule IDs
 
@@ -133,8 +136,15 @@ exit codes as `apex skill validate`:
 when parsing succeeded, `suite`. Findings include `rule_id`, `severity`, `path`,
 `line` (when known), `field`, `message`, and `remediation`.
 
+The task `timeout_seconds` ceiling (3600 seconds) is intentionally lower than the
+local runner configuration `runner.timeout_seconds` ceiling (86400 seconds). Suite
+authors cannot declare arbitrarily long runs; the runner configuration is an
+operator ceiling for tasks that do not declare a timeout. A task timeout overrides
+the configured runner timeout. See [execution-engine.md](execution-engine.md#timeout-policy).
+
 ## What validation does not promise
 
-A valid suite is well formed. It is not shown to be correct, fair, solvable, or safe
-to execute. Execution, sandboxing, and result scoring are later phases, and their
-guarantees will be documented separately.
+A valid suite is well formed. It is not shown to be correct, fair, solvable, or
+safe to execute. Local preparation and deterministic evaluation are implemented in
+Phase 4B; sandboxing and result scoring are not implemented. Execution is not a
+security sandbox, and authorized command output is persisted without redaction.

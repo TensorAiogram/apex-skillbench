@@ -3,7 +3,13 @@
 # Validate it without running anything:
 #   apex benchmark validate benchmarks/examples/python-maintenance
 #
-# Phase 4A only checks the format. Nothing in this suite is executed yet.
+# Prepare copies a fixture without executing any command:
+#   apex benchmark prepare benchmarks/examples/python-maintenance --task clean-report
+#
+# Evaluation runs command checks only with explicit authorization:
+#   apex benchmark evaluate .apex/runs/<run-id> --allow-commands
+#
+# Local command execution is not a security sandbox.
 
 schema_version: 1
 id: python-maintenance

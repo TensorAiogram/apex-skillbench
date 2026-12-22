@@ -13,25 +13,34 @@ import (
 )
 
 const (
-	benchmarkUsage         = "apex benchmark <validate|inspect> <suite-path> [--json]"
+	benchmarkUsage         = "apex benchmark <validate|inspect|prepare|evaluate|recover> ..."
 	benchmarkValidateUsage = "apex benchmark validate <suite-path> [--json]"
 	benchmarkInspectUsage  = "apex benchmark inspect <suite-path> [--json]"
+	benchmarkPrepareUsage  = "apex benchmark prepare <suite-path> --task <task-id> [--json]"
+	benchmarkEvaluateUsage = "apex benchmark evaluate <run-path> [--allow-commands] [--json]"
+	benchmarkRecoverUsage  = "apex benchmark recover <run-path> [--json]"
 )
 
 func benchmarkCommand() Command {
 	return Command{
 		Name:    "benchmark",
-		Summary: "Validate and inspect benchmark suites (no execution)",
+		Summary: "Validate, inspect, prepare and evaluate benchmark suites",
 		Usage:   benchmarkUsage,
-		Run: func(_ context.Context, env Env, args []string) error {
+		Run: func(ctx context.Context, env Env, args []string) error {
 			if len(args) == 0 {
-				return usagef("benchmark requires a subcommand: validate or inspect\nUsage: %s", benchmarkUsage)
+				return usagef("benchmark requires a subcommand: validate, inspect, prepare, evaluate or recover\nUsage: %s", benchmarkUsage)
 			}
 			switch args[0] {
 			case "validate":
 				return runBenchmarkReport(env, args[1:], benchmarkValidateUsage, renderBenchmarkValidate)
 			case "inspect":
 				return runBenchmarkReport(env, args[1:], benchmarkInspectUsage, renderBenchmarkInspect)
+			case "prepare":
+				return runBenchmarkPrepare(env, args[1:])
+			case "evaluate":
+				return runBenchmarkEvaluate(ctx, env, args[1:])
+			case "recover":
+				return runBenchmarkRecover(env, args[1:])
 			case "help", "-h", "--help":
 				fmt.Fprintf(env.Stdout, "Usage: %s\n", benchmarkUsage)
 				return nil

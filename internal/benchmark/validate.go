@@ -24,6 +24,15 @@ func ValidateSuite(s Suite) []findings.Finding {
 	return v.issues
 }
 
+// ValidateCheck checks the semantic rules of one evaluation check using the
+// same rules as ValidateSuite. Runtime code uses it to validate task snapshots
+// loaded from run storage without duplicating check validation.
+func ValidateCheck(c Check) []findings.Finding {
+	v := &validator{}
+	v.check(c, "check")
+	return v.issues
+}
+
 type validator struct {
 	issues []findings.Finding
 }

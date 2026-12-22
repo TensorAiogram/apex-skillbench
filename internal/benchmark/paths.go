@@ -43,6 +43,13 @@ func checkRelativePath(field, p string) []findings.Finding {
 	return nil
 }
 
+// IsSafeRelativePath reports whether p satisfies the same syntactic rules that
+// validation applies to suite paths. Execution uses it so that both stages share
+// one definition of a safe relative path.
+func IsSafeRelativePath(p string) bool {
+	return len(checkRelativePath("path", p)) == 0
+}
+
 // hasControl reports whether s contains any Unicode control character.
 func hasControl(s string) bool {
 	for _, r := range s {
