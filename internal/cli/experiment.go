@@ -11,6 +11,7 @@ import (
 
 	"github.com/apex-skillbench/apex-skillbench/internal/core"
 	"github.com/apex-skillbench/apex-skillbench/internal/experiment"
+	"github.com/apex-skillbench/apex-skillbench/internal/experiment/orchestrator"
 )
 
 const (
@@ -27,9 +28,11 @@ func experimentCommand() Command {
 		Usage:   experimentUsage,
 		Run: func(ctx context.Context, env Env, args []string) error {
 			if len(args) == 0 {
-				return usagef("experiment requires a subcommand: init, validate or inspect\nUsage: %s", experimentUsage)
+				return usagef("experiment requires a subcommand: init, validate, inspect or orchestration\nUsage: %s", experimentUsage)
 			}
 			switch args[0] {
+			case "orchestration":
+				return runExperimentOrchestration(env, args[1:])
 			case "init":
 				return runExperimentInit(env, args[1:])
 			case "validate":
@@ -43,6 +46,109 @@ func experimentCommand() Command {
 				return usagef("unknown experiment subcommand %q\nUsage: %s", args[0], experimentUsage)
 			}
 		},
+	}
+}
+
+func runExperimentOrchestration(env Env, args []string) error {
+	if len(args) == 1 && (args[0] == "--help" || args[0] == "-h") {
+		fmt.Fprintln(env.Stdout, "Usage: apex experiment orchestration <init|validate|inspect|status|recover|cancel> <experiment-id> [--json]")
+		return nil
+	}
+	if len(args) == 0 {
+		return usagef("orchestration requires a subcommand: init, validate, inspect, status, recover or cancel")
+	}
+	jsonOutput := false
+	positionals := make([]string, 0, 2)
+	for _, arg := range args[1:] {
+		switch arg {
+		case "--json":
+			jsonOutput = true
+		case "--help", "-h":
+			fmt.Fprintln(env.Stdout, "Usage: apex experiment orchestration <init|validate|inspect|status|recover|cancel> <experiment-id> [--json]")
+			return nil
+		default:
+			if strings.HasPrefix(arg, "-") {
+				return usagef("unknown orchestration flag: %s", arg)
+			}
+			positionals = append(positionals, arg)
+		}
+	}
+	if len(positionals) == 0 {
+		return usagef("missing experiment ID")
+	}
+	if len(positionals) != 1 {
+		return usagef("expected exactly one experiment ID")
+	}
+	apexDir := filepath.Join(env.WorkDir, ".apex")
+	experimentID := positionals[0]
+	switch args[0] {
+	case "init":
+		manifest, err := orchestrator.Initialize(orchestrator.InitializeOptions{ApexDir: apexDir, ExperimentID: experimentID})
+		if err != nil {
+			return err
+		}
+		if jsonOutput {
+			data, err := experiment.MarshalJSON(manifest)
+			if err != nil {
+				return err
+			}
+			_, err = env.Stdout.Write(data)
+			return err
+		}
+		fmt.Fprintf(env.Stdout, "Orchestration initialized: %s\nExperiment: %s\nStatus: %s\n", manifest.OrchestrationID, experimentID, orchestrator.StatusInitialized)
+		return nil
+	case "validate", "inspect", "status":
+		manifest, state, events, err := orchestrator.Inspect(apexDir, experimentID)
+		if err != nil {
+			return err
+		}
+		if jsonOutput {
+			view := map[string]any{"manifest": manifest, "state": state, "events": events}
+			data, err := experiment.MarshalJSON(view)
+			if err != nil {
+				return err
+			}
+			_, err = env.Stdout.Write(data)
+			return err
+		}
+		fmt.Fprintf(env.Stdout, "Orchestration: %s\nExperiment: %s\nStatus: %s\nEvents: %d\n", manifest.OrchestrationID, experimentID, state.Status, len(events))
+		return nil
+	case "recover":
+		if err := orchestrator.Recover(apexDir, experimentID); err != nil {
+			return err
+		}
+		manifest, state, events, err := orchestrator.Inspect(apexDir, experimentID)
+		if err != nil {
+			return err
+		}
+		if jsonOutput {
+			view := map[string]any{"manifest": manifest, "state": state, "events": events}
+			data, err := experiment.MarshalJSON(view)
+			if err != nil {
+				return err
+			}
+			_, err = env.Stdout.Write(data)
+			return err
+		}
+		fmt.Fprintf(env.Stdout, "Orchestration recovery complete: %s\n", experimentID)
+		return nil
+	case "cancel":
+		intent, err := orchestrator.Cancellation(apexDir, experimentID)
+		if err != nil {
+			return err
+		}
+		if jsonOutput {
+			data, err := experiment.MarshalJSON(intent)
+			if err != nil {
+				return err
+			}
+			_, err = env.Stdout.Write(data)
+			return err
+		}
+		fmt.Fprintf(env.Stdout, "Cancellation intent recorded: %s\n", intent.RequestID)
+		return nil
+	default:
+		return usagef("unknown orchestration subcommand: %s", args[0])
 	}
 }
 
