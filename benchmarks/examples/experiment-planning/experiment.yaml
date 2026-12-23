@@ -1,0 +1,85 @@
+schema_version: 1
+id: greeting-skill-planning-example
+name: Greeting skill planning example
+description: Planning-only example. Replace placeholder hashes before any future execution.
+benchmark:
+  suite_id: agent-fix
+  suite_version: "1.0.0"
+  suite_hash: 1111111111111111111111111111111111111111111111111111111111111111
+  task_id: fix-greeting
+  task_definition_hash: 2222222222222222222222222222222222222222222222222222222222222222
+  fixture_manifest_hash: 3333333333333333333333333333333333333333333333333333333333333333
+design:
+  type: paired
+  repetitions: 4
+  control_id: control
+pairing:
+  mode: paired
+  key:
+    - benchmark.task_id
+    - benchmark.fixture_manifest_hash
+    - random.seed
+  match:
+    - benchmark.task_id
+    - benchmark.fixture_manifest_hash
+    - model.requested_model
+    - agent.adapter
+    - environment.fingerprint
+  allowed_differences:
+    - condition.skill
+randomization:
+  algorithm: block_shuffle_v1
+  algorithm_version: 1
+  seed: "4f3cc65f2dd7420f9e2ce6fc8f7b6a7d"
+  block_size: 2
+conditions:
+  - id: control
+    role: control
+    label: No Skill
+    agent:
+      adapter: opencode
+      adapter_version: "2.6.7"
+      profile: apex-benchmark
+    model:
+      provider: example-provider
+      requested_model: example/model-a
+      sampling_available: false
+    skill:
+      mode: disabled
+    prompt:
+      text: Fix the greeting function.
+      fingerprint: 6a72c4f99ae15e23d49a5cbc73af0665d851cfb7d08cb55f033d74b1d70ecdfe
+    environment:
+      metadata:
+        os: linux
+        arch: amd64
+  - id: treatment-full
+    role: treatment
+    label: Full Skill
+    agent:
+      adapter: opencode
+      adapter_version: "2.6.7"
+      profile: apex-benchmark
+    model:
+      provider: example-provider
+      requested_model: example/model-a
+      sampling_available: false
+    skill:
+      mode: full
+      source_hash: 4444444444444444444444444444444444444444444444444444444444444444
+      artifact_hash: 5555555555555555555555555555555555555555555555555555555555555555
+    prompt:
+      text: Fix the greeting function.
+      fingerprint: 6a72c4f99ae15e23d49a5cbc73af0665d851cfb7d08cb55f033d74b1d70ecdfe
+    environment:
+      metadata:
+        os: linux
+        arch: amd64
+execution:
+  per_trial_timeout_seconds: 120
+  experiment_timeout_seconds: 3600
+  max_concurrency: 2
+  continue_on_failure: true
+analysis:
+  primary_metric: task_success
+  notes: Planning metadata only; no statistical analysis in Phase 5B.

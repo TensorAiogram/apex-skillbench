@@ -14,6 +14,7 @@ claims with reproducible, objective, test-based measurements.
 | `apex skill validate`, `apex skill inspect` (Phase 3) | Implemented and tested in source. |
 | `apex benchmark validate`, `apex benchmark inspect` (Phase 4A) | Implemented and tested in source. Validation only: nothing in a suite is executed. |
 | `apex benchmark prepare`, `apex benchmark evaluate`, `apex benchmark recover` (Phase 4B) | Implemented and tested in source. Local workspace preparation, deterministic evaluation with explicit command authorization, exclusive run locking, and interrupted-run recovery. **Not a security sandbox.** |
+| `apex experiment init`, `apex experiment validate`, `apex experiment inspect` (Phase 5B) | Implemented as a planning-only subsystem. Strictly validates experiment manifests, fingerprints conditions, expands trial plans, applies deterministic block randomization, and persists manifests, planning artifacts, and lifecycle state. It does not execute Agents or providers.
 | Agent Adapter contract and OpenCode CLI adapter (Phase 4C.1) | Implemented and tested in source with deterministic fake-executable tests. `apex benchmark agent-run` runs one explicitly authorized OpenCode CLI session against `submission/`, with per-run OpenCode V2 profile permissions, optional Skill mounting, structured `agent-result.json`, and interrupted-agent recovery. **Not an OS sandbox.** Only the OpenCode CLI adapter is implemented. |
 | Scoring, JSON/Markdown evaluation reports, and Skill comparisons (Phase 4C.2) | Implemented for existing deterministic checks and run artifacts. A comparison is factual and rejects incompatible runs. It is not a statistical significance test. |
 | Python evaluator protocol, other agent adapters | Not implemented |
@@ -345,6 +346,21 @@ timeout. A task timeout overrides the configured runner timeout.
 - It rejects unknown fields, so a misspelled key cannot silently change what is measured.
 - It never runs the commands that a suite lists in its checks.
 - A valid suite is well formed. It is not shown to be correct, fair, or safe to run.
+
+### Plan reproducible experiments
+
+```sh
+./bin/apex experiment init experiments/example.yaml
+./bin/apex experiment validate experiments/example.yaml --json
+./bin/apex experiment inspect <experiment-id> --json
+```
+
+Phase 5B is planning-only. It does not execute benchmarks or Agents, create runs,
+contact providers, or perform statistical analysis. The persisted experiment store
+is intended for trusted local users and filesystems; readers are unsynchronized and
+verification is fail-closed rather than a hostile-local-process defense. The format
+and persisted layout are documented in
+[docs/experiment-format.md](docs/experiment-format.md).
 
 ### Not yet available
 
