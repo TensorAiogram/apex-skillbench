@@ -1,0 +1,595 @@
+package execution
+
+import (
+	"bytes"
+	"errors"
+	"fmt"
+	"io/fs"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strconv"
+)
+
+type artifactState struct {
+	present bool
+	data    []byte
+	hash    string
+}
+
+type transactionPreState struct {
+	artifacts    map[string]artifactState
+	currentEvent []byte
+}
+
+func recoverJournal(root string, journal *TransactionJournal) error {
+	if err := journal.Validate(); err != nil {
+		return err
+	}
+	pre, err := inspectTransactionPreState(root, journal)
+	if err != nil {
+		return err
+	}
+	if err := runTransactionFault("recovery:after_classify"); err != nil {
+		return err
+	}
+	if err := applyJournalEvents(root, journal, pre.currentEvent); err != nil {
+		return err
+	}
+	if err := applyJournalOperations(root, journal, pre); err != nil {
+		return err
+	}
+	if err := cleanupJournalTemps(root, journal); err != nil {
+		return err
+	}
+	if err := runTransactionFault("final:before_verify"); err != nil {
+		return err
+	}
+	if err := verifyFinalJournalState(root, journal); err != nil {
+		return err
+	}
+	if err := runTransactionFault("final:after_verify"); err != nil {
+		return err
+	}
+	if err := runTransactionFault("journal:before_remove"); err != nil {
+		return err
+	}
+	journalPath := filepath.Join(root, StateDirName, TransactionFileName)
+	if err := os.Remove(journalPath); err != nil {
+		return err
+	}
+	if err := syncDirectory(filepath.Dir(journalPath)); err != nil {
+		return err
+	}
+	if err := runTransactionFault("journal:after_remove"); err != nil {
+		return err
+	}
+	return nil
+}
+
+func inspectTransactionPreState(root string, journal *TransactionJournal) (*transactionPreState, error) {
+	for _, dir := range []string{root, filepath.Join(root, StateDirName), filepath.Join(root, AttemptsDirName)} {
+		if err := requireRealDirectory(dir); err != nil {
+			return nil, err
+		}
+	}
+	if err := validateControlLocks(root); err != nil {
+		return nil, err
+	}
+	ownedTemps := map[string]bool{
+		journalTempPath(root, journal.TransactionID): true,
+	}
+	for i := range journal.Operations {
+		ownedTemps[operationTempPath(root, journal, i)] = true
+	}
+	eventsPath := StateDirName + "/" + EventsFileName
+	artifactPaths := map[string]bool{
+		ManifestFileName:                   true,
+		ManifestHashFileName:               true,
+		StateDirName + "/" + StateFileName: true,
+		eventsPath:                         true,
+		InventoryFileName:                  true,
+		InventoryHashFileName:              true,
+	}
+	for _, entry := range journal.IntendedInventory.Entries {
+		artifactPaths[entry.Path] = true
+	}
+	for _, entry := range entriesOf(journal.PriorInventory) {
+		artifactPaths[entry.Path] = true
+	}
+	for _, op := range journal.Operations {
+		artifactPaths[op.Path] = true
+	}
+
+	artifacts := make(map[string]artifactState)
+	for rel := range artifactPaths {
+		abs, err := artifactAbsPath(root, rel)
+		if err != nil {
+			return nil, err
+		}
+		data, err := readOptionalBounded(abs, artifactLimit(rel))
+		if err != nil {
+			return nil, err
+		}
+		if data == nil {
+			artifacts[rel] = artifactState{present: false}
+		} else {
+			artifacts[rel] = artifactState{present: true, data: data, hash: sha256Bytes(data)}
+		}
+	}
+
+	err := filepath.WalkDir(root, func(abs string, entry fs.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if abs == root {
+			return nil
+		}
+		rel, err := filepath.Rel(root, abs)
+		if err != nil {
+			return err
+		}
+		rel = filepath.ToSlash(rel)
+		info, err := os.Lstat(abs)
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return fmt.Errorf("%w: symbolic link in execution directory: %s", ErrCorrupt, rel)
+		}
+		if entry.IsDir() {
+			if rel != StateDirName && rel != AttemptsDirName {
+				return fmt.Errorf("%w: unexpected directory: %s", ErrCorrupt, rel)
+			}
+			return nil
+		}
+		if !info.Mode().IsRegular() {
+			return fmt.Errorf("%w: non-regular file: %s", ErrCorrupt, rel)
+		}
+		if controlFileNames[rel] || rel == StateDirName+"/"+TransactionFileName {
+			return nil
+		}
+		if ownedTemps[abs] {
+			return nil
+		}
+		if hasTransactionTempNameComponent(rel) {
+			return fmt.Errorf("%w: unattributed temporary file: %s", ErrCorrupt, rel)
+		}
+		if artifactPaths[rel] {
+			return nil
+		}
+		return fmt.Errorf("%w: unexpected artifact during transaction: %s", ErrCorrupt, rel)
+	})
+	if err != nil {
+		return nil, err
+	}
+
+	// Validate event log state including recognized partial append prefixes.
+	events := artifacts[eventsPath]
+	priorHasEvents := journal.PriorState != nil
+	var currentEvents []byte
+	var priorEvents []ExecutionEvent
+	if !events.present {
+		if priorHasEvents {
+			return nil, fmt.Errorf("%w: event log missing during transaction", ErrCorrupt)
+		}
+		currentEvents = nil
+	} else {
+		currentEvents = events.data
+		if priorHasEvents {
+			if int64(len(currentEvents)) < journal.PriorEventByteLength {
+				return nil, fmt.Errorf("%w: event log shorter than journaled prior prefix", ErrCorrupt)
+			}
+			priorBytes := currentEvents[:journal.PriorEventByteLength]
+			if sha256Bytes(priorBytes) != journal.PriorEventPrefixHash {
+				return nil, fmt.Errorf("%w: prior event prefix hash mismatch", ErrCorrupt)
+			}
+			parsedPrior, _, err := readEventPrefix(append([]byte(nil), priorBytes...), journal.PriorEventCount)
+			if err != nil {
+				return nil, err
+			}
+			priorEvents = parsedPrior
+		}
+		pos := journal.PriorEventByteLength
+		if !priorHasEvents {
+			pos = 0
+		}
+		tail := currentEvents[pos:]
+		if len(tail) > len(journal.IntendedEventBytes) || !bytes.HasPrefix(journal.IntendedEventBytes, tail) {
+			return nil, fmt.Errorf("%w: event log suffix does not match journaled event", ErrCorrupt)
+		}
+	}
+	var priorEventBytes []byte
+	if priorHasEvents {
+		priorEventBytes = currentEvents[:journal.PriorEventByteLength]
+	}
+	expectedFinalEvents := append(append([]byte(nil), priorEventBytes...), journal.IntendedEventBytes...)
+	if int64(len(expectedFinalEvents)) != journal.IntendedFinalEventByteLength ||
+		sha256Bytes(expectedFinalEvents) != journal.IntendedFinalEventHash {
+		return nil, fmt.Errorf("%w: journaled final event hash does not match prior prefix and intended event", ErrCorrupt)
+	}
+
+	// Validate every artifact is exactly in its journaled prior or intended
+	// state. Any other content fails closed before any mutation.
+	for rel := range artifactPaths {
+		if rel == eventsPath {
+			continue
+		}
+		st := artifacts[rel]
+		priorEntry, priorExists := inventoryEntryFor(entriesOf(journal.PriorInventory), rel)
+		intendedEntry, intendedExists := inventoryEntryFor(journal.IntendedInventory.Entries, rel)
+		if rel == InventoryFileName || rel == InventoryHashFileName {
+			priorEntry = InventoryEntry{}
+			intendedEntry = InventoryEntry{}
+			priorExists = journal.PriorState != nil
+			intendedExists = true
+			for _, op := range journal.Operations {
+				if op.Path != rel {
+					continue
+				}
+				priorEntry.SHA256 = op.PriorHash
+				intendedEntry.SHA256 = op.IntentHash
+			}
+		}
+		if !st.present {
+			// A prior artifact may never be missing. New artifacts are allowed
+			// to be absent before their create_exact/copy step runs.
+			if priorExists {
+				return nil, fmt.Errorf("%w: prior artifact missing during transaction: %s", ErrCorrupt, rel)
+			}
+			if !intendedExists {
+				return nil, fmt.Errorf("%w: unexpected artifact path: %s", ErrCorrupt, rel)
+			}
+			continue
+		}
+		matchesPrior := priorExists && st.hash == priorEntry.SHA256
+		matchesIntended := intendedExists && st.hash == intendedEntry.SHA256
+		if !matchesPrior && !matchesIntended {
+			return nil, fmt.Errorf("%w: artifact %s is neither in journaled prior nor intended state", ErrCorrupt, rel)
+		}
+	}
+
+	// State file if present must decode to one of the two journaled states.
+	statePath := StateDirName + "/" + StateFileName
+	if st := artifacts[statePath]; st.present {
+		var decoded ExecutionState
+		if err := decodeStrictJSON(st.data, &decoded); err != nil {
+			return nil, ErrCorrupt
+		}
+		if err := decoded.Validate(); err != nil {
+			return nil, ErrCorrupt
+		}
+		var stateOp ArtifactOperation
+		for _, op := range journal.Operations {
+			if op.Path == statePath {
+				stateOp = op
+				break
+			}
+		}
+		matchesPrior := journal.PriorState != nil && st.hash == stateOp.PriorHash
+		matchesIntended := st.hash == stateOp.IntentHash
+		if matchesPrior {
+			priorBytes, err := stateBytes(journal.PriorState)
+			if err != nil || !bytes.Equal(priorBytes, st.data) || !reflect.DeepEqual(decoded, *journal.PriorState) {
+				return nil, ErrCorrupt
+			}
+		} else if matchesIntended {
+			intendedBytes, err := stateBytes(&journal.IntendedState)
+			if err != nil || !bytes.Equal(intendedBytes, st.data) || !reflect.DeepEqual(decoded, journal.IntendedState) {
+				return nil, ErrCorrupt
+			}
+		} else {
+			return nil, ErrCorrupt
+		}
+	}
+	if err := validatePreStateSemantics(journal, artifacts, priorEvents); err != nil {
+		return nil, err
+	}
+	return &transactionPreState{artifacts: artifacts, currentEvent: currentEvents}, nil
+}
+
+func validatePreStateSemantics(journal *TransactionJournal, artifacts map[string]artifactState, priorEvents []ExecutionEvent) error {
+	var manifest *ExecutionManifest
+	if st := artifacts[ManifestFileName]; st.present {
+		var decoded ExecutionManifest
+		if err := decodeStrictJSON(st.data, &decoded); err != nil {
+			return fmt.Errorf("%w: invalid manifest during transaction", ErrCorrupt)
+		}
+		if err := decoded.Validate(); err != nil {
+			return ErrCorrupt
+		}
+		if decoded.ExperimentID != journal.ExperimentID || decoded.StoreID != journal.StoreID ||
+			decoded.ExperimentManifestHash != journal.IntendedState.ExperimentManifestHash ||
+			decoded.PlanHash != journal.IntendedState.PlanHash ||
+			!decoded.CreatedAt.Equal(journal.IntendedState.UpdatedAt) && journal.PriorState == nil {
+			return ErrCorrupt
+		}
+		manifest = &decoded
+	}
+	if journal.PriorState != nil {
+		if manifest == nil || len(priorEvents) == 0 {
+			return fmt.Errorf("%w: prior event history missing during transaction", ErrCorrupt)
+		}
+		if err := validateEventHistory(manifest, journal.PriorState, priorEvents); err != nil {
+			return fmt.Errorf("%w: invalid prior event history during transaction: %v", ErrCorrupt, err)
+		}
+	}
+	for rel := range artifacts {
+		if rel == ManifestHashFileName || rel == InventoryHashFileName || isAdmissionSidecarPath(rel) {
+			st := artifacts[rel]
+			if !st.present {
+				continue
+			}
+			if len(st.data) != 65 || st.data[64] != '\n' || !digestPattern.MatchString(string(st.data[:64])) {
+				return ErrCorrupt
+			}
+		}
+		if isAdmissionArtifactPath(rel) {
+			st := artifacts[rel]
+			if !st.present {
+				continue
+			}
+			var admission AttemptAdmission
+			if err := decodeStrictJSON(st.data, &admission); err != nil {
+				return fmt.Errorf("%w: invalid admission during transaction", ErrCorrupt)
+			}
+			if err := admission.Validate(); err != nil {
+				return ErrCorrupt
+			}
+			id := filepath.Base(rel)
+			id = id[:len(id)-len(".json")]
+			if admission.AttemptID != id || admission.ExperimentID != journal.ExperimentID ||
+				admission.ExperimentManifestHash != journal.IntendedState.ExperimentManifestHash ||
+				admission.PlanHash != journal.IntendedState.PlanHash {
+				return ErrCorrupt
+			}
+		}
+	}
+	return nil
+}
+
+func applyJournalEvents(root string, journal *TransactionJournal, current []byte) error {
+	eventsPath := filepath.Join(root, StateDirName, EventsFileName)
+	if journal.PriorState != nil {
+		if int64(len(current)) >= journal.PriorEventByteLength &&
+			bytes.Equal(current, append(append([]byte(nil), current[:journal.PriorEventByteLength]...), journal.IntendedEventBytes...)) {
+			return nil
+		}
+	} else if bytes.Equal(current, journal.IntendedEventBytes) {
+		return nil
+	}
+	if err := runTransactionFault("event:before_write"); err != nil {
+		return err
+	}
+	if int64(len(current)) > journal.PriorEventByteLength {
+		if err := truncateEventPrefix(eventsPath, journal.PriorEventByteLength); err != nil {
+			return err
+		}
+		if err := runTransactionFault("event:after_truncate"); err != nil {
+			return err
+		}
+	} else if len(current) == 0 {
+		if info, err := os.Lstat(eventsPath); err == nil {
+			if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+				return ErrCorrupt
+			}
+			if err := truncateEventPrefix(eventsPath, journal.PriorEventByteLength); err != nil {
+				return err
+			}
+		} else if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+	}
+	existingFinal := journal.PriorState != nil && int64(len(current)) == journal.PriorEventByteLength+int64(len(journal.IntendedEventBytes)) &&
+		bytes.HasSuffix(current, journal.IntendedEventBytes)
+	if priorFinal := journal.PriorState == nil && bytes.Equal(current, journal.IntendedEventBytes); priorFinal || existingFinal {
+		return nil
+	}
+	if err := appendEventExact(eventsPath, journal.IntendedEventBytes); err != nil {
+		return err
+	}
+	return runTransactionFault("event:after_write")
+}
+
+func applyJournalOperations(root string, journal *TransactionJournal, pre *transactionPreState) error {
+	for i := range journal.Operations {
+		op := journal.Operations[i]
+		st := pre.artifacts[op.Path]
+		abs, err := artifactAbsPath(root, op.Path)
+		if err != nil {
+			return err
+		}
+		switch op.Operation {
+		case "create_exact", "replace_exact":
+			if st.present && st.hash == op.IntentHash {
+				continue
+			}
+			if op.Operation == "replace_exact" && (!st.present || st.hash != op.PriorHash) {
+				return ErrCorrupt
+			}
+			if op.Operation == "create_exact" && st.present {
+				return ErrCorrupt
+			}
+			if err := runTransactionFault("op:before:" + strconv.Itoa(i)); err != nil {
+				return err
+			}
+			tmp := operationTempPath(root, journal, i)
+			if err := removeOwnedTemp(tmp); err != nil {
+				return err
+			}
+			if err := writeTransactionTemp(tmp, op.IntentBytes, ExecutionFileMode, strconv.Itoa(i)); err != nil {
+				return err
+			}
+			if info, err := os.Lstat(abs); err == nil {
+				if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+					return ErrCorrupt
+				}
+			} else if !errors.Is(err, fs.ErrNotExist) {
+				return err
+			}
+			if err := renameFile(tmp, abs); err != nil {
+				return err
+			}
+			if err := syncDirectory(filepath.Dir(abs)); err != nil {
+				return err
+			}
+			if err := runTransactionFault("op:after:" + strconv.Itoa(i)); err != nil {
+				return err
+			}
+		default:
+			return ErrCorrupt
+		}
+	}
+	return nil
+}
+
+func cleanupJournalTemps(root string, journal *TransactionJournal) error {
+	if err := runTransactionFault("cleanup:before"); err != nil {
+		return err
+	}
+	if err := removeOwnedTemp(journalTempPath(root, journal.TransactionID)); err != nil {
+		return err
+	}
+	for i := range journal.Operations {
+		if err := removeOwnedTemp(operationTempPath(root, journal, i)); err != nil {
+			return err
+		}
+	}
+	return runTransactionFault("cleanup:after")
+}
+
+func verifyFinalJournalState(root string, journal *TransactionJournal) error {
+	statePath := filepath.Join(root, StateDirName, StateFileName)
+	stateData, err := readBoundedRegular(statePath, MaxStateBytes)
+	if err != nil {
+		return ErrCorrupt
+	}
+	expectedStateBytes, err := stateBytes(&journal.IntendedState)
+	if err != nil || !bytes.Equal(stateData, expectedStateBytes) {
+		return fmt.Errorf("%w: final state does not match journal intent", ErrCorrupt)
+	}
+	var state ExecutionState
+	if err := decodeStrictJSON(stateData, &state); err != nil || !reflect.DeepEqual(state, journal.IntendedState) {
+		return fmt.Errorf("%w: final state decoding mismatch", ErrCorrupt)
+	}
+	eventsPath := filepath.Join(root, StateDirName, EventsFileName)
+	eventBytes, err := readBoundedRegular(eventsPath, MaxEventBytes)
+	if err != nil || int64(len(eventBytes)) != journal.IntendedFinalEventByteLength || sha256Bytes(eventBytes) != journal.IntendedFinalEventHash {
+		return fmt.Errorf("%w: final event log does not match journal intent", ErrCorrupt)
+	}
+	events, _, err := readEvents(eventsPath)
+	if err != nil || len(events) != journal.IntendedFinalEventCount {
+		return fmt.Errorf("%w: final event count does not match journal intent", ErrCorrupt)
+	}
+	for _, op := range journal.Operations {
+		abs, err := artifactAbsPath(root, op.Path)
+		if err != nil {
+			return err
+		}
+		data, err := readOptionalBounded(abs, artifactLimit(op.Path))
+		switch op.Operation {
+		case "create_exact", "replace_exact":
+			if err != nil || data == nil || sha256Bytes(data) != op.IntentHash || !bytes.Equal(data, op.IntentBytes) {
+				return fmt.Errorf("%w: final artifact %s does not match journal intent", ErrCorrupt, op.Path)
+			}
+		default:
+			return ErrCorrupt
+		}
+	}
+	disk, err := buildInventoryFromDisk(root, journal.ExperimentID, journal.StoreID)
+	if err != nil {
+		return err
+	}
+	if !inventoryEntriesEqual(disk.Entries, journal.IntendedInventory.Entries) || disk.RootHash != journal.IntendedInventory.RootHash {
+		return fmt.Errorf("%w: final inventory does not match journal intent", ErrCorrupt)
+	}
+	return nil
+}
+
+func truncateEventPrefix(path string, length int64) error {
+	if err := ensureNoSymlinkComponents(path); err != nil {
+		return err
+	}
+	info, err := os.Lstat(path)
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return ErrCorrupt
+	}
+	f, err := openFileNoFollow(path, os.O_WRONLY, 0)
+	if err != nil {
+		return err
+	}
+	opened, err := f.Stat()
+	if err != nil {
+		return closeWithError(f, err)
+	}
+	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
+		return closeWithError(f, ErrCorrupt)
+	}
+	if err := f.Truncate(length); err != nil {
+		return closeWithError(f, err)
+	}
+	if err := f.Sync(); err != nil {
+		return closeWithError(f, err)
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return syncDirectory(filepath.Dir(path))
+}
+
+func appendEventExact(path string, data []byte) (retErr error) {
+	if len(data) == 0 || data[len(data)-1] != '\n' {
+		return ErrCorrupt
+	}
+	if err := ensureNoSymlinkComponents(filepath.Dir(path)); err != nil {
+		return err
+	}
+	f, err := openFileNoFollow(path, os.O_WRONLY|os.O_APPEND|os.O_CREATE, ExecutionFileMode)
+	if err != nil {
+		return err
+	}
+	closed := false
+	defer func() {
+		if !closed {
+			retErr = errors.Join(retErr, f.Close())
+		}
+	}()
+	info, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if !info.Mode().IsRegular() {
+		return ErrCorrupt
+	}
+	if len(data) > 1 {
+		half := len(data) / 2
+		n, err := f.Write(data[:half])
+		if err != nil || n != half {
+			if err == nil {
+				err = ErrCorrupt
+			}
+			return err
+		}
+		if err := runTransactionFault("event:partial"); err != nil {
+			return err
+		}
+		data = data[half:]
+	}
+	if _, err := f.Write(data); err != nil {
+		return err
+	}
+	if err := runTransactionFault("event:written"); err != nil {
+		return err
+	}
+	if err := f.Sync(); err != nil {
+		return err
+	}
+	closed = true
+	if err := f.Close(); err != nil {
+		return err
+	}
+	return syncDirectory(filepath.Dir(path))
+}

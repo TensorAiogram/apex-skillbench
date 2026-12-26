@@ -55,6 +55,28 @@ func Execute(ctx context.Context, args []string, env Env) int {
 	commands := Commands()
 
 	if len(args) == 0 || isHelpFlag(args[0]) {
+		if len(args) > 1 && args[0] == "help" {
+			if len(args) > 2 {
+				fmt.Fprintln(env.Stderr, "apex: help takes at most one command name")
+				return core.ExitUsage
+			}
+			cmd, ok := lookupCommand(commands, args[1])
+			if !ok {
+				fmt.Fprintf(env.Stderr, "apex: unknown command %q\nRun 'apex help' to list available commands.\n", args[1])
+				return core.ExitUsage
+			}
+			helpEnv := env
+			helpEnv.Stderr = env.Stdout
+			if err := cmd.Run(ctx, helpEnv, []string{"-h"}); err != nil {
+				var status exitError
+				if errors.As(err, &status) {
+					return status.code
+				}
+				fmt.Fprintf(env.Stderr, "apex %s: %v\n", cmd.Name, err)
+				return core.ExitCode(err)
+			}
+			return core.ExitOK
+		}
 		printRootUsage(env.Stdout, commands)
 		return core.ExitOK
 	}
@@ -100,7 +122,7 @@ func printRootUsage(w io.Writer, commands []Command) {
 		fmt.Fprintf(w, "  %-10s %s\n", cmd.Name, cmd.Summary)
 	}
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "Run 'apex <command> -h' for command-specific help.")
+	fmt.Fprintln(w, "Run 'apex help <command>' or 'apex <command> -h' for command-specific help.")
 }
 
 // newFlagSet creates a FlagSet that reports errors and help to out.

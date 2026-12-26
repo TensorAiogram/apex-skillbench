@@ -158,7 +158,8 @@ func TestBenchmarkInspectJSONIncludesSuite(t *testing.T) {
 func TestBenchmarkUsageErrorsExitTwo(t *testing.T) {
 	cases := [][]string{
 		{"benchmark"},
-		{"benchmark", "run", "x"},
+		{"benchmark", "run"},
+		{"benchmark", "run", "inspect", "x"},
 		{"benchmark", "validate"},
 		{"benchmark", "validate", "a", "b"},
 		{"benchmark", "validate", "--verbose", "x"},

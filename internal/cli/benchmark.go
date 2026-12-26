@@ -13,17 +13,23 @@ import (
 )
 
 const (
-	benchmarkUsage           = "apex benchmark <validate|inspect|prepare|evaluate|evaluation|report|compare|comparison|agent-run|recover> ..."
-	benchmarkValidateUsage   = "apex benchmark validate <suite-path> [--json]"
-	benchmarkInspectUsage    = "apex benchmark inspect <suite-path> [--json]"
-	benchmarkPrepareUsage    = "apex benchmark prepare <suite-path> --task <task-id> [--json]"
-	benchmarkEvaluateUsage   = "apex benchmark evaluate <run-path> [--allow-commands] [--json]"
-	benchmarkAgentRunUsage   = "apex benchmark agent-run <run-path> --adapter opencode --allow-agent-execution [--model <model>] [--agent <profile>] [--skill <skill-dir>]... [--opencode-bin <path>] [--json]"
-	benchmarkRecoverUsage    = "apex benchmark recover <run-path> [--json]"
-	benchmarkEvaluationUsage = "apex benchmark evaluation inspect <run-path> [--json]"
-	benchmarkReportUsage     = "apex benchmark report <run-path> [--markdown|--json]"
-	benchmarkCompareUsage    = "apex benchmark compare <baseline-run> <skill-run> [--json]"
-	benchmarkComparisonUsage = "apex benchmark comparison inspect <comparison-id> [--json]"
+	benchmarkUsage            = "apex benchmark <validate|inspect|prepare|evaluate|evaluation|report|compare|comparison|runs|comparisons|run|summary|trends|agent-run|recover> ..."
+	benchmarkValidateUsage    = "apex benchmark validate <suite-path> [--json]"
+	benchmarkInspectUsage     = "apex benchmark inspect <suite-path> [--json]"
+	benchmarkPrepareUsage     = "apex benchmark prepare <suite-path> --task <task-id> [--json]"
+	benchmarkEvaluateUsage    = "apex benchmark evaluate <run-path> [--allow-commands] [--json]"
+	benchmarkAgentRunUsage    = "apex benchmark agent-run <run-path> --adapter opencode --allow-agent-execution [--model <model>] [--agent <profile>] [--skill <skill-dir>]... [--opencode-bin <path>] [--json]"
+	benchmarkRecoverUsage     = "apex benchmark recover <run-path> [--json]"
+	benchmarkEvaluationUsage  = "apex benchmark evaluation inspect <run-path> [--json]"
+	benchmarkReportUsage      = "apex benchmark report <run-path> [--markdown|--json]"
+	benchmarkCompareUsage     = "apex benchmark compare <baseline-run> <skill-run> [--json]"
+	benchmarkRunsUsage        = "apex benchmark runs [--json] [--limit N] [--id ID] [--sort-by id|created_at] [--order asc|desc] [--since RFC3339] [--until RFC3339]"
+	benchmarkComparisonsUsage = "apex benchmark comparisons [--json] [--limit N] [--id ID] [--sort-by id|created_at] [--order asc|desc] [--since RFC3339] [--until RFC3339]"
+	benchmarkRunUsage         = "apex benchmark run show <run-id> [--json]"
+	benchmarkRunDiffUsage     = "apex benchmark run diff <baseline-id> <candidate-id> [--json]"
+	benchmarkComparisonUsage  = "apex benchmark comparison <inspect|show> <comparison-id> [--json]"
+	benchmarkSummaryUsage     = "apex benchmark summary [--json] [--since RFC3339] [--until RFC3339]"
+	benchmarkTrendsUsage      = "apex benchmark trends [--json] [--since RFC3339] [--until RFC3339] [--limit N]"
 )
 
 func benchmarkCommand() Command {
@@ -33,7 +39,7 @@ func benchmarkCommand() Command {
 		Usage:   benchmarkUsage,
 		Run: func(ctx context.Context, env Env, args []string) error {
 			if len(args) == 0 {
-				return usagef("benchmark requires a subcommand: validate, inspect, prepare, evaluate, evaluation, report, compare, comparison, agent-run or recover\nUsage: %s", benchmarkUsage)
+				return usagef("benchmark requires a subcommand: validate, inspect, prepare, evaluate, evaluation, report, compare, comparison, runs, comparisons, run, summary, trends, agent-run or recover\nUsage: %s", benchmarkUsage)
 			}
 			switch args[0] {
 			case "validate":
@@ -54,6 +60,19 @@ func benchmarkCommand() Command {
 				return runBenchmarkCompare(env, args[1:])
 			case "comparison":
 				return runBenchmarkComparison(env, args[1:])
+			case "runs":
+				return runBenchmarkRuns(env, args[1:])
+			case "comparisons":
+				return runBenchmarkComparisons(env, args[1:])
+			case "run":
+				if len(args) > 1 && args[1] == "diff" {
+					return runBenchmarkRunDiff(env, args[2:])
+				}
+				return runBenchmarkRun(env, args[1:])
+			case "summary":
+				return runBenchmarkSummary(env, args[1:])
+			case "trends":
+				return runBenchmarkTrends(env, args[1:])
 			case "recover":
 				return runBenchmarkRecover(env, args[1:])
 			case "help", "-h", "--help":

@@ -1,0 +1,89 @@
+name: PostgreSQL 18 Persistence Integration
+
+on:
+  push:
+    paths:
+      - "internal/persistence/postgres/**"
+      - "internal/feasibility/protocol/**"
+      - "migrations/postgres/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/postgres-integration.yml"
+  pull_request:
+    paths:
+      - "internal/persistence/postgres/**"
+      - "internal/feasibility/protocol/**"
+      - "migrations/postgres/**"
+      - "go.mod"
+      - "go.sum"
+      - ".github/workflows/postgres-integration.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  postgres-18-integration:
+    name: PostgreSQL 18 integration
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: apex_test
+          POSTGRES_DB: apex_t1_test
+          # Ephemeral CI-only credential; prefer a repository secret. The
+          # workflow masks both the password and DSN before use.
+          POSTGRES_PASSWORD: ${{ secrets.APEX_POSTGRES_TEST_PASSWORD || format('apex_ci_ephemeral_{0}_{1}', github.run_id, github.run_attempt) }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U apex_test -d apex_t1_test"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+    env:
+      POSTGRES_PASSWORD: ${{ secrets.APEX_POSTGRES_TEST_PASSWORD || format('apex_ci_ephemeral_{0}_{1}', github.run_id, github.run_attempt) }}
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.4"
+          cache: true
+
+      - name: Configure masked isolated test DSN
+        shell: bash
+        run: |
+          set -euo pipefail
+          dsn="host=127.0.0.1 port=5432 user=apex_test password=${POSTGRES_PASSWORD} dbname=apex_t1_test sslmode=disable"
+          echo "::add-mask::${POSTGRES_PASSWORD}"
+          echo "::add-mask::${dsn}"
+          {
+            echo "APEX_POSTGRES_TEST_DSN=${dsn}"
+            echo "APEX_POSTGRES_TEST_ALLOW_DESTRUCTIVE=1"
+            echo "PGPASSWORD=${POSTGRES_PASSWORD}"
+          } >> "$GITHUB_ENV"
+
+      - name: Verify PostgreSQL 18 server
+        shell: bash
+        run: |
+          set -euo pipefail
+          version_num="$(psql "host=127.0.0.1 port=5432 user=apex_test dbname=apex_t1_test sslmode=disable" -Atc "SHOW server_version_num")"
+          echo "PostgreSQL server_version_num=${version_num}"
+          test "${version_num}" -ge 180000
+
+      - name: Run PostgreSQL integration tests (T1/T2/T9)
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -count=1 -v ./internal/persistence/postgres -run '^(TestPostgreSQLIntegration|TestPostgreSQLLiveFoundation)'
+
+      - name: Run full Go test suite
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -count=1 ./...

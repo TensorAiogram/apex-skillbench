@@ -1,4 +1,4 @@
-.PHONY: all build test vet fmt-check go-test py-test lint clean
+.PHONY: all build test vet fmt-check go-test py-test lint release clean
 
 BINARY := bin/apex
 PKG := ./...
@@ -7,6 +7,9 @@ all: build
 
 build:
 	go build -o $(BINARY) ./cmd/apex
+
+release:
+	./scripts/release-build.sh $${VERSION:-0.1.0}
 
 test: go-test py-test
 

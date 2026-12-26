@@ -216,6 +216,42 @@ func TestLoadRunHandlesCorruption(t *testing.T) {
 	})
 }
 
+func TestWriteFileAtomicDurableModeAndNoTemporaryFile(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "atomic.json")
+	if err := writeFileAtomic(path, []byte("{\n  \"ok\": true\n}\n"), 0o640); err != nil {
+		t.Fatalf("writeFileAtomic: %v", err)
+	}
+
+	got, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got) != "{\n  \"ok\": true\n}\n" {
+		t.Fatalf("unexpected atomic file content: %q", got)
+	}
+
+	if runtime.GOOS != "windows" {
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if gotMode := info.Mode().Perm(); gotMode != 0o640 {
+			t.Fatalf("atomic file mode = %04o, want 0640", gotMode)
+		}
+	}
+
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, entry := range entries {
+		if strings.HasPrefix(entry.Name(), ".apex-tmp-") {
+			t.Fatalf("temporary atomic-write file left behind: %s", entry.Name())
+		}
+	}
+}
+
 func TestCreateRunDirNeverOverwrites(t *testing.T) {
 	runsDir := filepath.Join(t.TempDir(), "runs")
 	first, err := CreateRunDir(runsDir, "run-fixed")

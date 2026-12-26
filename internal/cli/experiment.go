@@ -15,7 +15,7 @@ import (
 )
 
 const (
-	experimentUsage         = "apex experiment <init|validate|inspect> ..."
+	experimentUsage         = "apex experiment <init|validate|inspect|orchestration|attempt> ..."
 	experimentInitUsage     = "apex experiment init [experiment-yaml-path]"
 	experimentValidateUsage = "apex experiment validate <experiment-yaml-path> [--json]"
 	experimentInspectUsage  = "apex experiment inspect <experiment-id|experiment-json-path|experiment-yaml-path> [--json]"
@@ -28,11 +28,13 @@ func experimentCommand() Command {
 		Usage:   experimentUsage,
 		Run: func(ctx context.Context, env Env, args []string) error {
 			if len(args) == 0 {
-				return usagef("experiment requires a subcommand: init, validate, inspect or orchestration\nUsage: %s", experimentUsage)
+				return usagef("experiment requires a subcommand: init, validate, inspect, orchestration or attempt\nUsage: %s", experimentUsage)
 			}
 			switch args[0] {
 			case "orchestration":
 				return runExperimentOrchestration(env, args[1:])
+			case "attempt":
+				return runExperimentAttempt(env, args[1:])
 			case "init":
 				return runExperimentInit(env, args[1:])
 			case "validate":

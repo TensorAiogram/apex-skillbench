@@ -1,0 +1,63 @@
+name: Prepare Release Artifacts
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Release version, for example 0.1.0"
+        required: true
+        default: "0.1.0"
+
+permissions:
+  contents: read
+
+jobs:
+  prepare-artifacts:
+    name: Test and build release artifacts
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.4"
+          cache: true
+
+      - name: Verify formatting
+        run: test -z "$(gofmt -l .)"
+
+      - name: Run vet
+        run: go vet ./...
+
+      - name: Run tests
+        run: go test -count=1 ./...
+
+      - name: Build release artifacts
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          ./scripts/release-build.sh "${RELEASE_VERSION}" "dist/apex-${RELEASE_VERSION}"
+
+      - name: Verify embedded version
+        env:
+          RELEASE_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+          output="$(dist/apex-${RELEASE_VERSION}/apex-${RELEASE_VERSION}-linux-amd64 version)"
+          printf '%s\n' "${output}"
+          case "${output}" in
+            "apex ${RELEASE_VERSION} ("*) ;;
+            *) echo "unexpected embedded version: ${output}" >&2; exit 1 ;;
+          esac
+
+      - name: Upload artifacts for manual review
+        uses: actions/upload-artifact@v4
+        with:
+          name: apex-${{ inputs.version }}
+          path: dist/apex-${{ inputs.version }}/
+          if-no-files-found: error

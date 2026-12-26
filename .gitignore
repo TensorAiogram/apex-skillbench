@@ -1,26 +1,22 @@
-# Build output
+# Go build outputs
 /bin/
 /dist/
-
-# Go
+*.exe
 *.test
-*.out
-coverage.out
 
-# Python
+# Local runtime state
+.apex/
 __pycache__/
-*.py[cod]
-.venv/
 .pytest_cache/
-.ruff_cache/
-*.egg-info/
+.venv/
+venv/
 
-# Editors / OS
-.idea/
+# Editors and OS files
 .vscode/
+.idea/
 .DS_Store
 Thumbs.db
 
-# APEX runtime output
-/reports/
-/.apex-workspaces/
+# Test and coverage output
+coverage.out
+coverage.txt

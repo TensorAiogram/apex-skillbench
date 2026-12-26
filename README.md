@@ -32,7 +32,8 @@ results locally under `.apex/runs/`.
   precedence over any optional AI-assisted judgment.
 - **Versioned JSON protocol:** planned, over stdin and stdout.
 
-See [docs/skill-format.md](docs/skill-format.md) for the Skill format,
+See [docs/architecture.md](docs/architecture.md) for the implemented component
+overview, [docs/skill-format.md](docs/skill-format.md) for the Skill format,
 [docs/benchmark-format.md](docs/benchmark-format.md) for the benchmark schema, and
 [docs/execution-engine.md](docs/execution-engine.md) for run preparation,
 evaluation, storage, and command execution rules.
@@ -282,6 +283,25 @@ benchmark hashes, fixture hashes, Agent/model identities, incomplete runs, missi
 Skill evidence, and repeated use of the same run. One low-sample pair does not
 establish statistical significance.
 
+### Inspect persisted runs and analytics
+
+```sh
+./bin/apex benchmark runs --json --sort-by created_at --order desc --limit 20
+./bin/apex benchmark run show <run-id> --json
+./bin/apex benchmark comparisons --json --sort-by created_at --order desc
+./bin/apex benchmark comparison show <comparison-id> --json
+./bin/apex benchmark summary --json --since 2026-01-01T00:00:00Z
+./bin/apex benchmark run diff <baseline-run-id> <candidate-run-id> --json
+./bin/apex benchmark trends --json --since 2026-01-01T00:00:00Z --limit 100
+```
+
+These commands read existing `.apex/runs` and `.apex/comparisons` artifacts only.
+They reject missing or corrupt artifacts, preserve unavailable metric values, and
+do not execute benchmarks or Agents. Time windows use inclusive RFC3339 boundaries
+and timezone-normalized comparisons. Run inventories support ID and timestamp
+ordering; summaries and trends keep metric configurations separate and do not infer
+statistical significance or improvement direction.
+
 For an Agent task, `evaluate` always verifies the immutable `workspace/` fixture,
 then requires a completed successful `AgentState` and a valid `agent-result.json`
 with status `completed` before evaluating checks against `submission/`. Missing,
@@ -365,10 +385,11 @@ and persisted layout are documented in
 ### Not yet available
 
 Only the OpenCode CLI agent adapter is implemented; other providers and adapters
-are not. Scoring, aggregate reports, the Python evaluator protocol,
-orchestration, scheduling, remote execution, and process
-isolation/sandboxing are planned for later phases or explicitly out of scope for
-the current foundation.
+are not. The Python evaluator protocol, remote execution, process isolation, and
+native strict-isolation runtime enforcement are not implemented. Existing summary
+and trend commands report persisted observations; they do not add statistical
+significance or improvement/regression scoring. G0 approvals remain open, and G1,
+T5a, T5b, and S4 remain unauthorized.
 
 ## Security limitations
 
@@ -413,10 +434,47 @@ Full details: [docs/security-model.md](docs/security-model.md), [docs/execution-
 7. Scoring, JSON and Markdown reports
 8. Security foundation and documentation completion
 
+## Tests
+
+Run the Go test suite and static checks:
+
+```sh
+go test -count=1 ./...
+go vet ./...
+gofmt -l .
+```
+
+Race tests are supported for repository validation:
+
+```sh
+go test -race -count=1 ./...
+```
+
+## Source releases
+
+Release artifacts are reproducible build outputs for review, not evidence of native
+runtime support on every target. Linux amd64 has native runtime verification;
+Windows amd64 and Darwin cross-build targets require native validation before they
+should be described as runtime-supported.
+
+For source-release binaries, download the matching artifact and `SHA256SUMS`, then
+verify it locally:
+
+```sh
+sha256sum -c SHA256SUMS
+```
+
+Linux amd64 has native runtime verification. Windows amd64 and Darwin amd64/arm64
+artifacts are cross-build verified only until native runtime tests are performed.
+See [docs/releasing.md](docs/releasing.md) for build, checksum, download, and manual
+GitHub release instructions. Maintainers may run `make release VERSION=0.1.0`; that
+creates files under `dist/` but does not publish or tag anything.
+
 ## Contributing
 
-See [CONTRIBUTING.md](CONTRIBUTING.md) and [CODE_OF_CONDUCT.md](CODE_OF_CONDUCT.md).
-The contributing guide is planned and not yet written.
+See [CONTRIBUTING.md](CONTRIBUTING.md) for the development and test workflow.
+This repository does not claim a security-sandbox or native strict-isolation
+implementation until the corresponding evidence and approvals exist.
 
 ## License
 

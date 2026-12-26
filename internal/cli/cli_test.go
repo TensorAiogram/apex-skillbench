@@ -58,6 +58,25 @@ func TestHelpFlagIsAccepted(t *testing.T) {
 	}
 }
 
+func TestHelpWithCommandPrintsCommandUsage(t *testing.T) {
+	stdout, _, code := runCLI(t, t.TempDir(), "help", "version")
+	if code != core.ExitOK {
+		t.Fatalf("exit code = %d, want %d", code, core.ExitOK)
+	}
+	if !strings.Contains(stdout, "Usage: apex version") {
+		t.Fatalf("help output missing usage: %q", stdout)
+	}
+
+	_, stderr, code := runCLI(t, t.TempDir(), "help", "frobnicate")
+	if code != core.ExitUsage || !strings.Contains(stderr, "unknown command") {
+		t.Fatalf("unknown help target: code=%d stderr=%q", code, stderr)
+	}
+	_, stderr, code = runCLI(t, t.TempDir(), "help", "version", "extra")
+	if code != core.ExitUsage || !strings.Contains(stderr, "at most one command") {
+		t.Fatalf("extra help arguments: code=%d stderr=%q", code, stderr)
+	}
+}
+
 func TestUnknownCommandIsUsageError(t *testing.T) {
 	_, stderr, code := runCLI(t, t.TempDir(), "frobnicate")
 	if code != core.ExitUsage {

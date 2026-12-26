@@ -72,12 +72,22 @@ func readRegularFileBounded(path string, limit int64) ([]byte, error) {
 	if !opened.Mode().IsRegular() || !os.SameFile(info, opened) {
 		return nil, fmt.Errorf("%s changed while being opened", path)
 	}
+	if opened.Size() > limit {
+		return nil, fmt.Errorf("%s exceeds %d bytes", path, limit)
+	}
 	data, err := io.ReadAll(io.LimitReader(f, limit+1))
 	if err != nil {
 		return nil, err
 	}
 	if int64(len(data)) > limit {
 		return nil, fmt.Errorf("%s exceeds %d bytes", path, limit)
+	}
+	after, err := f.Stat()
+	if err != nil {
+		return nil, err
+	}
+	if after.Size() != opened.Size() || after.ModTime() != opened.ModTime() {
+		return nil, fmt.Errorf("%s changed while being read", path)
 	}
 	return data, nil
 }
@@ -99,15 +109,23 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 		}
 	}()
 
-	if _, err := tmp.Write(data); err != nil {
+	for len(data) > 0 {
+		n, err := tmp.Write(data)
+		if err != nil {
+			_ = tmp.Close()
+			return err
+		}
+		if n == 0 {
+			_ = tmp.Close()
+			return io.ErrShortWrite
+		}
+		data = data[n:]
+	}
+	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
 		return err
 	}
 	if err := tmp.Sync(); err != nil {
-		_ = tmp.Close()
-		return err
-	}
-	if err := tmp.Chmod(perm); err != nil {
 		_ = tmp.Close()
 		return err
 	}
