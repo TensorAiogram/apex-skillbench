@@ -26,6 +26,7 @@ func run() int {
 	}
 
 	return cli.Execute(ctx, os.Args[1:], cli.Env{
+		Stdin:   os.Stdin,
 		Stdout:  os.Stdout,
 		Stderr:  os.Stderr,
 		WorkDir: workDir,

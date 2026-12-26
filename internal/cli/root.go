@@ -14,6 +14,7 @@ import (
 
 // Env carries the process-level dependencies of one CLI invocation.
 type Env struct {
+	Stdin   io.Reader
 	Stdout  io.Writer
 	Stderr  io.Writer
 	WorkDir string
@@ -46,6 +47,7 @@ func Commands() []Command {
 		skillCommand(),
 		benchmarkCommand(),
 		experimentCommand(),
+		tuiCommand(),
 	}
 }
 
@@ -53,6 +55,14 @@ func Commands() []Command {
 // process exit status.
 func Execute(ctx context.Context, args []string, env Env) int {
 	commands := Commands()
+
+	if len(args) == 0 && isInteractiveTerminal(env) {
+		if err := launchTUI(ctx, env); err != nil {
+			fmt.Fprintf(env.Stderr, "apex tui: %v\n", err)
+			return core.ExitCode(err)
+		}
+		return core.ExitOK
+	}
 
 	if len(args) == 0 || isHelpFlag(args[0]) {
 		if len(args) > 1 && args[0] == "help" {
