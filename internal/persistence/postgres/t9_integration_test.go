@@ -725,7 +725,7 @@ func TestPostgreSQLIntegrationT9ConcurrentTakeovers(t *testing.T) {
 			defer wg.Done()
 			cctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 			defer cancel()
-			req := takeoverRequestFor(r, fmt.Sprintf("owner-diff-%d-%s", i, r.Identity.OperationID), fmt.Sprintf("t9-diff-%d", i))
+			req := takeoverRequestFor(r, fmt.Sprintf("owner-diff-%d-%s", i, r.Identity.OperationID), fmt.Sprintf("t9-diff-%d-%s", i, r.Identity.OperationID))
 			res, err := Takeover(cctx, db, req)
 			seqResults <- struct {
 				result TakeoverResult
