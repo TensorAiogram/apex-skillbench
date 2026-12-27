@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"math"
 	"time"
 )
@@ -156,12 +157,16 @@ type Result struct {
 	Categories             []CategoryResult       `json:"categories"`
 	Measurements           map[string]Measurement `json:"measurements"`
 	Findings               []Finding              `json:"findings"`
+	EvidenceCoverage       EvidenceCoverage       `json:"evidence_coverage"`
+	AnalysisEligibility    AnalysisEligibility    `json:"analysis_eligibility"`
 	DeterministicHash      string                 `json:"deterministic_hash"`
 }
 
 // DeterministicHash computes the legacy-compatible deterministic value for
 // callers that have not migrated to the v2 structural/evidence hashes.
-// New v2 artifacts use StructuralHash and EvidenceHash instead.
+// New v2 artifacts use StructuralHash and EvidenceHash instead. The serialized
+// shape intentionally excludes derived coverage/eligibility report fields so
+// existing deterministic-hash values remain stable.
 func DeterministicHash(r Result) (string, error) {
 	copyResult := r
 	copyResult.EvaluatedAt = time.Time{}
@@ -170,7 +175,41 @@ func DeterministicHash(r Result) (string, error) {
 	copyResult.StructuralHash = ""
 	copyResult.EvidenceHash = ""
 	copyResult.Measurements = nil
-	data, err := json.Marshal(copyResult)
+	legacy := struct {
+		SchemaVersion          int                    `json:"schema_version"`
+		EvaluationID           string                 `json:"evaluation_id"`
+		BenchmarkID            string                 `json:"benchmark_id"`
+		BenchmarkVersion       string                 `json:"benchmark_version,omitempty"`
+		TaskID                 string                 `json:"task_id"`
+		DefinitionHash         string                 `json:"definition_hash"`
+		StructuralHash         string                 `json:"structural_hash,omitempty"`
+		EvidenceHash           string                 `json:"evidence_hash,omitempty"`
+		RunID                  string                 `json:"run_id"`
+		Agent                  Identity               `json:"agent"`
+		Model                  string                 `json:"model,omitempty"`
+		Skills                 []SkillEvidence        `json:"skills,omitempty"`
+		FixtureManifestHash    string                 `json:"fixture_manifest_hash"`
+		SubmissionManifestHash string                 `json:"submission_manifest_hash,omitempty"`
+		EvaluatedAt            time.Time              `json:"evaluated_at"`
+		Status                 string                 `json:"status"`
+		Task                   TaskResult             `json:"task"`
+		Aggregate              Aggregate              `json:"aggregate"`
+		Categories             []CategoryResult       `json:"categories"`
+		Measurements           map[string]Measurement `json:"measurements"`
+		Findings               []Finding              `json:"findings"`
+		DeterministicHash      string                 `json:"deterministic_hash"`
+	}{
+		SchemaVersion: copyResult.SchemaVersion, EvaluationID: copyResult.EvaluationID,
+		BenchmarkID: copyResult.BenchmarkID, BenchmarkVersion: copyResult.BenchmarkVersion,
+		TaskID: copyResult.TaskID, DefinitionHash: copyResult.DefinitionHash,
+		RunID: copyResult.RunID, Agent: copyResult.Agent, Model: copyResult.Model,
+		Skills: copyResult.Skills, FixtureManifestHash: copyResult.FixtureManifestHash,
+		SubmissionManifestHash: copyResult.SubmissionManifestHash, EvaluatedAt: copyResult.EvaluatedAt,
+		Status: copyResult.Status, Task: copyResult.Task, Aggregate: copyResult.Aggregate,
+		Categories: copyResult.Categories, Measurements: copyResult.Measurements,
+		Findings: copyResult.Findings, DeterministicHash: copyResult.DeterministicHash,
+	}
+	data, err := json.Marshal(legacy)
 	if err != nil {
 		return "", err
 	}
@@ -230,6 +269,71 @@ func EvidenceHash(r Result) (string, error) {
 	}
 	h := sha256.Sum256(data)
 	return hex.EncodeToString(h[:]), nil
+}
+
+// VerifyResultHashes recomputes the existing v2 structural and evidence hashes
+// from the canonical data they cover and compares them with the recorded
+// values. It does not trust, refresh, or regenerate recorded hashes. Hashes
+// provide content-integrity consistency checks; they are not authenticity
+// signatures.
+func VerifyResultHashes(r Result) error {
+	if r.SchemaVersion == LegacySchemaVersion {
+		return fmt.Errorf("legacy evaluation schema_version 1 has no v2 structural/evidence hashes")
+	}
+	if r.SchemaVersion != SchemaVersion {
+		return fmt.Errorf("unsupported evaluation schema_version %d", r.SchemaVersion)
+	}
+	if err := validateHashValue("structural_hash", r.StructuralHash); err != nil {
+		return err
+	}
+	if err := validateHashValue("evidence_hash", r.EvidenceHash); err != nil {
+		return err
+	}
+	structural, err := StructuralHash(r)
+	if err != nil {
+		return err
+	}
+	if r.StructuralHash != structural {
+		return fmt.Errorf("structural_hash mismatch: recorded structural hash does not match canonical structural data")
+	}
+	evidence, err := EvidenceHash(r)
+	if err != nil {
+		return err
+	}
+	if r.EvidenceHash != evidence && r.Skills == nil {
+		// Existing v2 artifacts omit an empty skills slice (omitempty), so a
+		// strict read decodes nil even though the artifact was built from a
+		// non-nil empty slice. Accept the canonical empty-slice form too without
+		// changing the EvidenceHash formula or trusting the recorded value.
+		emptySkills := r
+		emptySkills.Skills = []SkillEvidence{}
+		alternate, alternateErr := EvidenceHash(emptySkills)
+		if alternateErr != nil {
+			return alternateErr
+		}
+		if r.EvidenceHash == alternate {
+			evidence = alternate
+		}
+	}
+	if r.EvidenceHash != evidence {
+		return fmt.Errorf("evidence_hash mismatch: recorded evidence hash does not match canonical evidence data")
+	}
+	return nil
+}
+
+func validateHashValue(name, value string) error {
+	if value == "" {
+		return fmt.Errorf("v2 evaluation is missing %s", name)
+	}
+	if len(value) != 64 {
+		return fmt.Errorf("%s is malformed", name)
+	}
+	for _, c := range value {
+		if !((c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')) {
+			return fmt.Errorf("%s is malformed", name)
+		}
+	}
+	return nil
 }
 
 // FloatPointer returns a pointer for a finite, non-negative float.

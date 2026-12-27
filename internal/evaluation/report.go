@@ -8,9 +8,50 @@ import (
 	"math"
 	"sort"
 	"strings"
+	"time"
 )
 
-// MarshalJSON writes bounded, deterministic-indented JSON.
+// resultDiskV2 is the persisted schema-v2 evaluation layout. Derived coverage
+// and eligibility views are exposed in reports but are not duplicated on disk.
+type resultDiskV2 struct {
+	SchemaVersion          int                    `json:"schema_version"`
+	EvaluationID           string                 `json:"evaluation_id"`
+	BenchmarkID            string                 `json:"benchmark_id"`
+	BenchmarkVersion       string                 `json:"benchmark_version,omitempty"`
+	TaskID                 string                 `json:"task_id"`
+	DefinitionHash         string                 `json:"definition_hash"`
+	StructuralHash         string                 `json:"structural_hash,omitempty"`
+	EvidenceHash           string                 `json:"evidence_hash,omitempty"`
+	RunID                  string                 `json:"run_id"`
+	Agent                  Identity               `json:"agent"`
+	Model                  string                 `json:"model,omitempty"`
+	Skills                 []SkillEvidence        `json:"skills,omitempty"`
+	FixtureManifestHash    string                 `json:"fixture_manifest_hash"`
+	SubmissionManifestHash string                 `json:"submission_manifest_hash,omitempty"`
+	EvaluatedAt            time.Time              `json:"evaluated_at"`
+	Status                 string                 `json:"status"`
+	Task                   TaskResult             `json:"task"`
+	Aggregate              Aggregate              `json:"aggregate"`
+	Categories             []CategoryResult       `json:"categories"`
+	Measurements           map[string]Measurement `json:"measurements"`
+	Findings               []Finding              `json:"findings"`
+	DeterministicHash      string                 `json:"deterministic_hash"`
+}
+
+func diskResult(r *Result) resultDiskV2 {
+	return resultDiskV2{
+		SchemaVersion: r.SchemaVersion, EvaluationID: r.EvaluationID, BenchmarkID: r.BenchmarkID,
+		BenchmarkVersion: r.BenchmarkVersion, TaskID: r.TaskID, DefinitionHash: r.DefinitionHash,
+		StructuralHash: r.StructuralHash, EvidenceHash: r.EvidenceHash, RunID: r.RunID,
+		Agent: r.Agent, Model: r.Model, Skills: r.Skills, FixtureManifestHash: r.FixtureManifestHash,
+		SubmissionManifestHash: r.SubmissionManifestHash, EvaluatedAt: r.EvaluatedAt,
+		Status: r.Status, Task: r.Task, Aggregate: r.Aggregate, Categories: r.Categories,
+		Measurements: r.Measurements, Findings: r.Findings, DeterministicHash: r.DeterministicHash,
+	}
+}
+
+// MarshalJSON writes bounded, deterministic-indented JSON including derived
+// evidence coverage and analysis eligibility views.
 func MarshalJSON(r *Result) ([]byte, error) {
 	if r == nil {
 		return nil, fmt.Errorf("evaluation result is nil")
@@ -18,11 +59,31 @@ func MarshalJSON(r *Result) ([]byte, error) {
 	if err := ValidateResult(r); err != nil {
 		return nil, err
 	}
+	view := *r
+	ComputeDerivedEvidence(&view)
+	return encodeResultJSON(&view)
+}
+
+// marshalResultDiskJSON writes the bounded, deterministic persisted v2 layout.
+// Derived report views are intentionally excluded so existing artifact
+// serialization and canonical hashes remain unchanged.
+func marshalResultDiskJSON(r *Result) ([]byte, error) {
+	if r == nil {
+		return nil, fmt.Errorf("evaluation result is nil")
+	}
+	if err := ValidateResult(r); err != nil {
+		return nil, err
+	}
+	disk := diskResult(r)
+	return encodeResultJSON(&disk)
+}
+
+func encodeResultJSON(v any) ([]byte, error) {
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false)
 	enc.SetIndent("", "  ")
-	if err := enc.Encode(r); err != nil {
+	if err := enc.Encode(v); err != nil {
 		return nil, err
 	}
 	if buf.Len() > MaxReportBytes {
@@ -68,7 +129,14 @@ func DecodeStrictJSON(data []byte, r *Result) error {
 	} else if err != io.EOF {
 		return err
 	}
-	return ValidateResult(r)
+	if err := ValidateResult(r); err != nil {
+		return err
+	}
+	if err := VerifyResultHashes(*r); err != nil {
+		return err
+	}
+	ComputeDerivedEvidence(r)
+	return nil
 }
 
 // ValidateResult validates report boundaries and evidence consistency.
@@ -205,6 +273,27 @@ func RenderMarkdown(r *Result) ([]byte, error) {
 	for _, check := range r.Task.Checks {
 		fmt.Fprintf(&b, "| %s | %s | %d | %s |\n", escapeCell(check.ID), escapeCell(check.Status), check.Weight, escapeCell(check.Explanation))
 	}
+	coverage := ComputeEvidenceCoverage(r)
+	eligibility := ComputeAnalysisEligibility(r)
+	fmt.Fprintf(&b, "\n## Evidence Coverage\n\n")
+	fmt.Fprintf(&b, "- Expected checks: %d\n", coverage.ExpectedChecks)
+	fmt.Fprintf(&b, "- Observed checks: %d (passed: %d, failed: %d)\n", coverage.ObservedChecks, coverage.PassedChecks, coverage.FailedChecks)
+	fmt.Fprintf(&b, "- Errored checks: %d\n", coverage.ErroredChecks)
+	fmt.Fprintf(&b, "- Skipped checks: %d\n", coverage.SkippedChecks)
+	fmt.Fprintf(&b, "- Unavailable checks: %d\n", coverage.UnavailableChecks)
+	fmt.Fprintf(&b, "- Observed weight: %d\n", coverage.ObservedWeight)
+	if coverage.CoverageAvailable && coverage.CoveragePercent != nil {
+		fmt.Fprintf(&b, "- Observed check coverage: %.2f%% (%d/%d)\n", *coverage.CoveragePercent, coverage.ObservedChecks, coverage.ExpectedChecks)
+	} else {
+		fmt.Fprintln(&b, "- Observed check coverage: unavailable")
+	}
+	fmt.Fprintf(&b, "\n## Analysis Eligibility\n\n")
+	fmt.Fprintf(&b, "- Eligible: **%t**\n", eligibility.Eligible)
+	if len(eligibility.Reasons) > 0 {
+		fmt.Fprintf(&b, "- Reasons: %s\n", escapeInline(strings.Join(eligibility.Reasons, ", ")))
+	} else {
+		fmt.Fprintln(&b, "- Reasons: none")
+	}
 	fmt.Fprintf(&b, "\n## Aggregate\n\n")
 	fmt.Fprintf(&b, "- Tasks: %d total, %d passed, %d failed, %d incomplete\n", r.Aggregate.TotalTasks, r.Aggregate.PassedTasks, r.Aggregate.FailedTasks, r.Aggregate.IncompleteTasks)
 	fmt.Fprintf(&b, "- Check pass rate: %.2f%%\n", r.Aggregate.CheckPassRate)
@@ -229,6 +318,7 @@ func RenderMarkdown(r *Result) ([]byte, error) {
 			fmt.Fprintf(&b, "- %s: unavailable (source: %s)\n", escapeInline(key), escapeInline(measurement.Source))
 		}
 	}
+	fmt.Fprintf(&b, "\nAnalysis eligibility reflects observed check coverage and positive observed weight only; it does not establish statistical significance or inferential sufficiency.\n")
 	fmt.Fprintf(&b, "\nThis report contains no raw command output or credential values.\n")
 	data := []byte(b.String())
 	if len(data) > MaxReportBytes {
@@ -256,6 +346,24 @@ func RenderComparisonMarkdown(r *ComparisonResult) ([]byte, error) {
 	fmt.Fprintf(&b, "- Benchmark: `%s`\n", escapeInline(r.BenchmarkID))
 	fmt.Fprintf(&b, "- Valid comparison: **%t**\n", r.Valid)
 	fmt.Fprintf(&b, "- Sample count: %d\n", r.SampleCount)
+	fmt.Fprintf(&b, "\n## Evidence Coverage and Analysis Eligibility\n\n")
+	fmt.Fprintf(&b, "- Baseline observed checks: %d/%d (passed: %d, failed: %d, errored: %d, skipped: %d, unavailable: %d); observed weight: %d\n",
+		r.BaselineCoverage.ObservedChecks, r.BaselineCoverage.ExpectedChecks,
+		r.BaselineCoverage.PassedChecks, r.BaselineCoverage.FailedChecks,
+		r.BaselineCoverage.ErroredChecks, r.BaselineCoverage.SkippedChecks,
+		r.BaselineCoverage.UnavailableChecks, r.BaselineCoverage.ObservedWeight)
+	fmt.Fprintf(&b, "- Skill-enabled observed checks: %d/%d (passed: %d, failed: %d, errored: %d, skipped: %d, unavailable: %d); observed weight: %d\n",
+		r.SkillCoverage.ObservedChecks, r.SkillCoverage.ExpectedChecks,
+		r.SkillCoverage.PassedChecks, r.SkillCoverage.FailedChecks,
+		r.SkillCoverage.ErroredChecks, r.SkillCoverage.SkippedChecks,
+		r.SkillCoverage.UnavailableChecks, r.SkillCoverage.ObservedWeight)
+	fmt.Fprintf(&b, "- Analysis eligible: **%t**\n", r.AnalysisEligibility.Eligible)
+	if len(r.AnalysisEligibility.Reasons) > 0 {
+		fmt.Fprintf(&b, "- Analysis eligibility reasons: %s\n", escapeInline(strings.Join(r.AnalysisEligibility.Reasons, ", ")))
+	} else {
+		fmt.Fprintln(&b, "- Analysis eligibility reasons: none")
+	}
+	fmt.Fprintf(&b, "\nCompatibility validity and analysis eligibility are distinct: validity checks identity/configuration, while eligibility reports check coverage and observed weight only.\n")
 	fmt.Fprintf(&b, "\n## Metrics\n\n")
 	fmt.Fprintln(&b, "| Metric | Baseline | Skill-enabled | Difference | Relative change | Availability |")
 	fmt.Fprintln(&b, "|---|---:|---:|---:|---:|---|")
@@ -287,7 +395,7 @@ func RenderComparisonMarkdown(r *ComparisonResult) ([]byte, error) {
 			fmt.Fprintf(&b, "- **%s** %s: %s\n", escapeInline(finding.Severity), escapeInline(finding.Code), escapeInline(finding.Message))
 		}
 	}
-	fmt.Fprintf(&b, "\nA low-sample comparison does not establish statistical significance.\n")
+	fmt.Fprintf(&b, "\nA low-sample comparison does not establish statistical significance. Analysis eligibility does not establish inferential sufficiency.\n")
 	data := []byte(b.String())
 	if len(data) > MaxReportBytes {
 		return nil, fmt.Errorf("comparison Markdown report exceeds %d bytes", MaxReportBytes)

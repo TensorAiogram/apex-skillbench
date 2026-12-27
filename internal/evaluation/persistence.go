@@ -24,8 +24,9 @@ var ErrNotFound = errors.New("evaluation artifact not found")
 
 var comparisonIDPattern = regexp.MustCompile(`^comparison-[0-9a-f]{16}$`)
 
-// WriteEvaluationAtomically writes evaluation.json plus a separate hash file.
-// Existing artifacts are not overwritten.
+// WriteEvaluationAtomically writes evaluation.json plus a separate byte-hash
+// file. The sidecar is a content-integrity checksum, not an authenticity
+// signature. Existing artifacts are not overwritten.
 func WriteEvaluationAtomically(runDir string, r *Result) error {
 	if r == nil {
 		return fmt.Errorf("evaluation result is nil")
@@ -33,7 +34,10 @@ func WriteEvaluationAtomically(runDir string, r *Result) error {
 	if err := ValidateResult(r); err != nil {
 		return err
 	}
-	data, err := MarshalJSON(r)
+	if err := VerifyResultHashes(*r); err != nil {
+		return err
+	}
+	data, err := marshalResultDiskJSON(r)
 	if err != nil {
 		return err
 	}
@@ -49,7 +53,10 @@ func WriteEvaluationAtomically(runDir string, r *Result) error {
 	return writeHashAtomically(filepath.Join(runDir, HashFileName), data)
 }
 
-// ReadEvaluationStrict reads and validates a run's evaluation.json.
+// ReadEvaluationStrict reads and validates a run's evaluation.json. Exact
+// persisted bytes are checked against the sidecar checksum, then the decoded v2
+// structural and evidence hashes are recomputed from canonical content. These
+// checks establish content consistency only, not authenticity.
 func ReadEvaluationStrict(runDir string) (*Result, error) {
 	path := filepath.Join(runDir, "evaluation.json")
 	data, err := readBounded(path, MaxReportBytes)

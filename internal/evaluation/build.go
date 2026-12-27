@@ -243,6 +243,7 @@ func Build(opts Options) (*Result, error) {
 	if err != nil {
 		return nil, err
 	}
+	ComputeDerivedEvidence(out)
 	return out, nil
 }
 

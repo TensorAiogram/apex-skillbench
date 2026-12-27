@@ -46,6 +46,9 @@ type ComparisonResult struct {
 	Valid               bool                        `json:"valid"`
 	SampleCount         int                         `json:"sample_count"`
 	Findings            []ComparisonFinding         `json:"findings"`
+	BaselineCoverage    EvidenceCoverage            `json:"baseline_coverage"`
+	SkillCoverage       EvidenceCoverage            `json:"skill_coverage"`
+	AnalysisEligibility AnalysisEligibility         `json:"analysis_eligibility"`
 	Metrics             map[string]ComparisonMetric `json:"metrics"`
 }
 
@@ -176,6 +179,7 @@ func Compare(baseline, skill *Result, now time.Time) (*ComparisonResult, error) 
 	if _, err := rand.Read(buf); err != nil {
 		return nil, err
 	}
+	baselineCoverage, skillCoverage, eligibility := ComputeComparisonEligibility(baseline, skill)
 	out := &ComparisonResult{
 		SchemaVersion: ComparisonSchemaVersion, ComparisonID: "comparison-" + hex.EncodeToString(buf),
 		BenchmarkID: benchmarkID, BenchmarkVersion: benchmarkVersion,
@@ -184,7 +188,9 @@ func Compare(baseline, skill *Result, now time.Time) (*ComparisonResult, error) 
 		Agent: agent, Model: model, SkillID: skillID, SkillHash: skillHash,
 		FixtureManifestHash: fixtureHash, BenchmarkHash: benchmarkHash,
 		ComparedAt: now.UTC(), Valid: valid, SampleCount: 1, Findings: findings,
-		Metrics: make(map[string]ComparisonMetric),
+		BaselineCoverage: baselineCoverage, SkillCoverage: skillCoverage,
+		AnalysisEligibility: eligibility,
+		Metrics:             make(map[string]ComparisonMetric),
 	}
 	if !valid {
 		return out, nil

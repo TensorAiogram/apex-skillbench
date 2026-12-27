@@ -10,7 +10,7 @@ import (
 )
 
 func validEvaluationResult() *Result {
-	return &Result{
+	r := &Result{
 		SchemaVersion: SchemaVersion, EvaluationID: "eval-test", BenchmarkID: "suite",
 		BenchmarkVersion: "1.0.0", TaskID: "task", DefinitionHash: strings.Repeat("d", 64), RunID: "run-test",
 		Agent: Identity{ID: "fake-agent", Version: "1.0.0"}, Model: "fake/model",
@@ -22,6 +22,11 @@ func validEvaluationResult() *Result {
 		Measurements: map[string]Measurement{MetricPassedChecks: {Available: true, Source: "evaluator", Value: Float64Pointer(1), Unit: "checks"}},
 		Findings:     []Finding{},
 	}
+	str, _ := StructuralHash(*r)
+	ev, _ := EvidenceHash(*r)
+	r.StructuralHash = str
+	r.EvidenceHash = ev
+	return r
 }
 
 func TestEvaluationPersistenceRoundTripAndTamper(t *testing.T) {

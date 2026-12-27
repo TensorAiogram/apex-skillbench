@@ -88,7 +88,21 @@ func runBenchmarkEvaluation(env Env, args []string) error {
 
 func renderEvaluationHuman(w io.Writer, r *evaluation.Result) error {
 	earned := r.Task.Score * r.Task.MaximumScore / 100
-	_, err := io.WriteString(w, fmt.Sprintf("Evaluation: %s\nBenchmark: %s\nTask: %s\nRun: %s\nStatus: %s\nScore: %.2f%%\nEarned weight: %.2f\nMaximum weight: %.2f\n", r.EvaluationID, r.BenchmarkID, r.TaskID, r.RunID, r.Status, r.Task.Score, earned, r.Task.MaximumScore))
+	coverage := evaluation.ComputeEvidenceCoverage(r)
+	eligibility := evaluation.ComputeAnalysisEligibility(r)
+	coverageText := "unavailable"
+	if coverage.CoverageAvailable && coverage.CoveragePercent != nil {
+		coverageText = fmt.Sprintf("%.2f%% (%d/%d)", *coverage.CoveragePercent, coverage.ObservedChecks, coverage.ExpectedChecks)
+	}
+	reasons := "none"
+	if len(eligibility.Reasons) > 0 {
+		reasons = strings.Join(eligibility.Reasons, ",")
+	}
+	_, err := io.WriteString(w, fmt.Sprintf("Evaluation: %s\nBenchmark: %s\nTask: %s\nRun: %s\nStatus: %s\nScore: %.2f%%\nEarned weight: %.2f\nMaximum weight: %.2f\nObserved coverage: %s\nObserved checks: %d/%d (passed=%d failed=%d errored=%d skipped=%d unavailable=%d)\nObserved weight: %d\nAnalysis eligible: %t\nEligibility reasons: %s\n",
+		r.EvaluationID, r.BenchmarkID, r.TaskID, r.RunID, r.Status, r.Task.Score, earned, r.Task.MaximumScore,
+		coverageText, coverage.ObservedChecks, coverage.ExpectedChecks, coverage.PassedChecks, coverage.FailedChecks,
+		coverage.ErroredChecks, coverage.SkippedChecks, coverage.UnavailableChecks, coverage.ObservedWeight,
+		eligibility.Eligible, reasons))
 	return err
 }
 
@@ -688,14 +702,47 @@ type benchmarkSummary struct {
 	LatestComparisonID             *string                        `json:"latest_comparison_id"`
 }
 
+type evaluationSkillProvenance struct {
+	ID          string `json:"id"`
+	ContentHash string `json:"content_hash"`
+}
+
+type evaluationEnvironmentProvenance struct {
+	Available          bool  `json:"available"`
+	TimeoutSeconds     int   `json:"timeout_seconds,omitempty"`
+	TaskTimeoutSeconds int   `json:"task_timeout_seconds,omitempty"`
+	RunTimeoutSeconds  int   `json:"run_timeout_seconds,omitempty"`
+	MaxOutputBytes     int64 `json:"max_output_bytes,omitempty"`
+	ContinueOnFailure  bool  `json:"continue_on_failure,omitempty"`
+}
+
+// evaluationMetricProvenance records persisted execution configuration that
+// affects metric comparability. Empty identity/version/model values mean the
+// provenance is unknown and are never treated as wildcards matching known
+// values. SamplingAvailable is false because run artifacts do not persist
+// sampling configuration; unknown sampling is therefore distinct from any
+// future known value.
+type evaluationMetricProvenance struct {
+	AgentID           string                          `json:"agent_id"`
+	AgentVersion      string                          `json:"agent_version"`
+	RequestedModel    string                          `json:"requested_model"`
+	ResolvedModel     string                          `json:"resolved_model"`
+	Model             string                          `json:"model"`
+	Skills            []evaluationSkillProvenance     `json:"skills"`
+	SamplingAvailable bool                            `json:"sampling_available"`
+	Sampling          string                          `json:"sampling,omitempty"`
+	Environment       evaluationEnvironmentProvenance `json:"environment"`
+}
+
 type evaluationMetricCompatibility struct {
-	Metric     string `json:"metric"`
-	Benchmark  string `json:"benchmark"`
-	Version    string `json:"version"`
-	Task       string `json:"task"`
-	Definition string `json:"definition"`
-	Unit       string `json:"unit"`
-	Source     string `json:"source"`
+	Metric     string                     `json:"metric"`
+	Benchmark  string                     `json:"benchmark"`
+	Version    string                     `json:"version"`
+	Task       string                     `json:"task"`
+	Definition string                     `json:"definition"`
+	Unit       string                     `json:"unit"`
+	Source     string                     `json:"source"`
+	Provenance evaluationMetricProvenance `json:"provenance"`
 }
 
 type evaluationMetricSummaryGroup struct {
@@ -851,16 +898,12 @@ func runBenchmarkTrends(env Env, args []string) error {
 			}
 			return fmt.Errorf("cannot read evaluation for run %q: %w", r.ID, err)
 		}
+		provenance, err := loadEvaluationProvenance(r, runDir, evaluationResult)
+		if err != nil {
+			return fmt.Errorf("cannot read provenance for run %q: %w", r.ID, err)
+		}
 		for metricName, measurement := range evaluationResult.Measurements {
-			compatibility := evaluationMetricCompatibility{
-				Metric:     metricName,
-				Benchmark:  evaluationResult.BenchmarkID,
-				Version:    evaluationResult.BenchmarkVersion,
-				Task:       evaluationResult.TaskID,
-				Definition: evaluationResult.DefinitionHash,
-				Unit:       measurement.Unit,
-				Source:     measurement.Source,
-			}
+			compatibility := evaluationCompatibilityFor(evaluationResult, provenance, metricName, measurement)
 			key := metricCompatibilityKey(compatibility)
 			group := groups[key]
 			if group == nil {
@@ -922,7 +965,7 @@ func runBenchmarkTrends(env Env, args []string) error {
 		result.MetricGroups = append(result.MetricGroups, *group)
 	}
 	sort.Slice(result.MetricGroups, func(i, j int) bool {
-		return metricCompatibilityKey(result.MetricGroups[i].Compatibility) < metricCompatibilityKey(result.MetricGroups[j].Compatibility)
+		return compareEvaluationMetricCompatibility(result.MetricGroups[i].Compatibility, result.MetricGroups[j].Compatibility) < 0
 	})
 
 	if filters.jsonOutput {
@@ -934,9 +977,10 @@ func runBenchmarkTrends(env Env, args []string) error {
 	}
 	for _, group := range result.MetricGroups {
 		compatibility := group.Compatibility
-		fmt.Fprintf(env.Stdout, "Metric: %s\nBenchmark: %s\nVersion: %s\nTask: %s\nDefinition: %s\nUnit: %s\nSource: %s\nObservations: %d\nSufficient: %t\n",
+		fmt.Fprintf(env.Stdout, "Metric: %s\nBenchmark: %s\nVersion: %s\nTask: %s\nDefinition: %s\nUnit: %s\nSource: %s\nProvenance: %s\nObservations: %d\nSufficient: %t\n",
 			compatibility.Metric, compatibility.Benchmark, orDash(compatibility.Version), compatibility.Task,
-			compatibility.Definition, orDash(compatibility.Unit), orDash(compatibility.Source), group.ObservationCount, group.Sufficient)
+			compatibility.Definition, orDash(compatibility.Unit), orDash(compatibility.Source),
+			provenanceHuman(compatibility.Provenance), group.ObservationCount, group.Sufficient)
 		if len(group.Points) == 0 {
 			fmt.Fprintln(env.Stdout, "  No timestamped observations")
 			continue
@@ -1059,13 +1103,12 @@ func runBenchmarkSummary(env Env, args []string) error {
 			evaluationResult, err := evaluation.ReadEvaluationStrict(runDir)
 			if err == nil {
 				summary.EvaluationStatusDistribution[evaluationResult.Status]++
+				provenance, provenanceErr := loadEvaluationProvenance(r, runDir, evaluationResult)
+				if provenanceErr != nil {
+					return fmt.Errorf("cannot read provenance for run %q: %w", r.ID, provenanceErr)
+				}
 				for metricName, measurement := range evaluationResult.Measurements {
-					compatibility := evaluationMetricCompatibility{
-						Metric: metricName, Benchmark: evaluationResult.BenchmarkID,
-						Version: evaluationResult.BenchmarkVersion, Task: evaluationResult.TaskID,
-						Definition: evaluationResult.DefinitionHash, Unit: measurement.Unit,
-						Source: measurement.Source,
-					}
+					compatibility := evaluationCompatibilityFor(evaluationResult, provenance, metricName, measurement)
 					key := metricCompatibilityKey(compatibility)
 					group := metricGroupAccumulator[key]
 					if group == nil {
@@ -1120,26 +1163,7 @@ func runBenchmarkSummary(env Env, args []string) error {
 		summary.MetricGroups = append(summary.MetricGroups, group)
 	}
 	sort.Slice(summary.MetricGroups, func(i, j int) bool {
-		a, b := summary.MetricGroups[i].Compatibility, summary.MetricGroups[j].Compatibility
-		if a.Metric != b.Metric {
-			return a.Metric < b.Metric
-		}
-		if a.Benchmark != b.Benchmark {
-			return a.Benchmark < b.Benchmark
-		}
-		if a.Version != b.Version {
-			return a.Version < b.Version
-		}
-		if a.Task != b.Task {
-			return a.Task < b.Task
-		}
-		if a.Definition != b.Definition {
-			return a.Definition < b.Definition
-		}
-		if a.Unit != b.Unit {
-			return a.Unit < b.Unit
-		}
-		return a.Source < b.Source
+		return compareEvaluationMetricCompatibility(summary.MetricGroups[i].Compatibility, summary.MetricGroups[j].Compatibility) < 0
 	})
 
 	if latestRunID == "" {
@@ -1225,13 +1249,13 @@ func runBenchmarkSummary(env Env, args []string) error {
 		for _, group := range summary.MetricGroups {
 			compatibility := group.Compatibility
 			if group.Minimum != nil && group.Maximum != nil {
-				fmt.Fprintf(env.Stdout, "  %s: observations=%d benchmark=%s version=%s task=%s definition=%s unit=%s source=%s minimum=%g maximum=%g\n",
+				fmt.Fprintf(env.Stdout, "  %s: observations=%d benchmark=%s version=%s task=%s definition=%s unit=%s source=%s provenance=[%s] minimum=%g maximum=%g\n",
 					compatibility.Metric, group.ObservationCount, compatibility.Benchmark, orDash(compatibility.Version), compatibility.Task,
-					compatibility.Definition, compatibility.Unit, compatibility.Source, *group.Minimum, *group.Maximum)
+					compatibility.Definition, compatibility.Unit, compatibility.Source, provenanceHuman(compatibility.Provenance), *group.Minimum, *group.Maximum)
 			} else {
-				fmt.Fprintf(env.Stdout, "  %s: observations=%d aggregate=unavailable benchmark=%s version=%s task=%s definition=%s unit=%s source=%s\n",
+				fmt.Fprintf(env.Stdout, "  %s: observations=%d aggregate=unavailable benchmark=%s version=%s task=%s definition=%s unit=%s source=%s provenance=[%s]\n",
 					compatibility.Metric, group.ObservationCount, compatibility.Benchmark, orDash(compatibility.Version), compatibility.Task,
-					compatibility.Definition, compatibility.Unit, compatibility.Source)
+					compatibility.Definition, compatibility.Unit, compatibility.Source, provenanceHuman(compatibility.Provenance))
 			}
 		}
 	}
@@ -1252,9 +1276,210 @@ func orDash(value string) string {
 	return value
 }
 
-func metricCompatibilityKey(c evaluationMetricCompatibility) string {
-	return c.Metric + "\x00" + c.Benchmark + "\x00" + c.Version + "\x00" + c.Task + "\x00" + c.Definition + "\x00" + c.Unit + "\x00" + c.Source
+func evaluationCompatibilityFor(result *evaluation.Result, provenance evaluationMetricProvenance, metricName string, measurement evaluation.Measurement) evaluationMetricCompatibility {
+	return evaluationMetricCompatibility{
+		Metric:     metricName,
+		Benchmark:  result.BenchmarkID,
+		Version:    result.BenchmarkVersion,
+		Task:       result.TaskID,
+		Definition: result.DefinitionHash,
+		Unit:       measurement.Unit,
+		Source:     measurement.Source,
+		Provenance: provenance,
+	}
 }
+
+func loadEvaluationProvenance(r *runner.Run, runDir string, result *evaluation.Result) (evaluationMetricProvenance, error) {
+	p := evaluationMetricProvenance{Skills: make([]evaluationSkillProvenance, 0)}
+	if result == nil {
+		return p, nil
+	}
+	p.AgentID = result.Agent.ID
+	p.AgentVersion = result.Agent.Version
+	p.Model = result.Model
+	seenSkills := make(map[evaluationSkillProvenance]bool)
+	addSkill := func(id, contentHash string) {
+		if id == "" && contentHash == "" {
+			return
+		}
+		skill := evaluationSkillProvenance{ID: id, ContentHash: contentHash}
+		if !seenSkills[skill] {
+			seenSkills[skill] = true
+			p.Skills = append(p.Skills, skill)
+		}
+	}
+	for _, skill := range result.Skills {
+		addSkill(skill.ID, skill.ContentHash)
+	}
+	if r != nil {
+		if r.Skill != nil {
+			addSkill(r.Skill.ID, r.Skill.ContentHash)
+		}
+		for _, skill := range r.Skills {
+			addSkill(skill.ID, skill.ContentHash)
+		}
+		if r.AgentState != nil {
+			for _, skill := range r.AgentState.Skills {
+				addSkill(skill.ID, skill.ContentHash)
+			}
+		}
+		p.Environment = evaluationEnvironmentProvenance{
+			Available:          true,
+			TimeoutSeconds:     r.Execution.TimeoutSeconds,
+			TaskTimeoutSeconds: r.Execution.TaskTimeoutSeconds,
+			RunTimeoutSeconds:  r.Execution.RunTimeoutSeconds,
+			MaxOutputBytes:     r.Execution.MaxOutputBytes,
+			ContinueOnFailure:  r.Execution.ContinueOnFailure,
+		}
+		if r.AgentState != nil {
+			if p.AgentID == "" {
+				p.AgentID = r.AgentState.Adapter
+			}
+			if p.AgentVersion == "" {
+				p.AgentVersion = r.AgentState.AdapterVersion
+			}
+			agentResult, err := runner.LoadAgentResult(runDir, *r)
+			if err != nil {
+				return evaluationMetricProvenance{}, fmt.Errorf("cannot read agent result: %w", err)
+			}
+			if p.AgentID == "" {
+				p.AgentID = agentResult.Adapter.ID
+			}
+			if p.AgentVersion == "" {
+				p.AgentVersion = agentResult.Adapter.Version
+			}
+			p.RequestedModel = agentResult.RequestedModel
+			p.ResolvedModel = agentResult.ResolvedModel
+			if p.Model == "" {
+				if p.ResolvedModel != "" {
+					p.Model = p.ResolvedModel
+				} else {
+					p.Model = p.RequestedModel
+				}
+			}
+		}
+	}
+	sort.Slice(p.Skills, func(i, j int) bool {
+		if p.Skills[i].ID != p.Skills[j].ID {
+			return p.Skills[i].ID < p.Skills[j].ID
+		}
+		return p.Skills[i].ContentHash < p.Skills[j].ContentHash
+	})
+	return p, nil
+}
+
+func appendCompatibilityKeyPart(b *strings.Builder, value string) {
+	b.WriteString(strconv.Itoa(len(value)))
+	b.WriteByte(':')
+	b.WriteString(value)
+}
+
+func appendCompatibilityKeyBool(b *strings.Builder, value bool) {
+	if value {
+		b.WriteString("1:")
+	} else {
+		b.WriteString("0:")
+	}
+}
+
+func evaluationProvenanceKey(p evaluationMetricProvenance) string {
+	var b strings.Builder
+	appendCompatibilityKeyPart(&b, p.AgentID)
+	appendCompatibilityKeyPart(&b, p.AgentVersion)
+	appendCompatibilityKeyPart(&b, p.RequestedModel)
+	appendCompatibilityKeyPart(&b, p.ResolvedModel)
+	appendCompatibilityKeyPart(&b, p.Model)
+	skills := append([]evaluationSkillProvenance(nil), p.Skills...)
+	sort.Slice(skills, func(i, j int) bool {
+		if skills[i].ID != skills[j].ID {
+			return skills[i].ID < skills[j].ID
+		}
+		return skills[i].ContentHash < skills[j].ContentHash
+	})
+	b.WriteString(strconv.Itoa(len(skills)))
+	b.WriteByte(':')
+	for _, skill := range skills {
+		appendCompatibilityKeyPart(&b, skill.ID)
+		appendCompatibilityKeyPart(&b, skill.ContentHash)
+	}
+	appendCompatibilityKeyBool(&b, p.SamplingAvailable)
+	appendCompatibilityKeyPart(&b, p.Sampling)
+	appendCompatibilityKeyBool(&b, p.Environment.Available)
+	appendCompatibilityKeyPart(&b, strconv.Itoa(p.Environment.TimeoutSeconds))
+	appendCompatibilityKeyPart(&b, strconv.Itoa(p.Environment.TaskTimeoutSeconds))
+	appendCompatibilityKeyPart(&b, strconv.Itoa(p.Environment.RunTimeoutSeconds))
+	appendCompatibilityKeyPart(&b, strconv.FormatInt(p.Environment.MaxOutputBytes, 10))
+	appendCompatibilityKeyBool(&b, p.Environment.ContinueOnFailure)
+	return b.String()
+}
+
+func metricCompatibilityKey(c evaluationMetricCompatibility) string {
+	var b strings.Builder
+	appendCompatibilityKeyPart(&b, c.Metric)
+	appendCompatibilityKeyPart(&b, c.Benchmark)
+	appendCompatibilityKeyPart(&b, c.Version)
+	appendCompatibilityKeyPart(&b, c.Task)
+	appendCompatibilityKeyPart(&b, c.Definition)
+	appendCompatibilityKeyPart(&b, c.Unit)
+	appendCompatibilityKeyPart(&b, c.Source)
+	appendCompatibilityKeyPart(&b, evaluationProvenanceKey(c.Provenance))
+	return b.String()
+}
+
+func compareEvaluationMetricCompatibility(a, b evaluationMetricCompatibility) int {
+	for _, pair := range [][2]string{
+		{a.Metric, b.Metric},
+		{a.Benchmark, b.Benchmark},
+		{a.Version, b.Version},
+		{a.Task, b.Task},
+		{a.Definition, b.Definition},
+		{a.Unit, b.Unit},
+		{a.Source, b.Source},
+	} {
+		if pair[0] < pair[1] {
+			return -1
+		}
+		if pair[0] > pair[1] {
+			return 1
+		}
+	}
+	aKey, bKey := evaluationProvenanceKey(a.Provenance), evaluationProvenanceKey(b.Provenance)
+	if aKey < bKey {
+		return -1
+	}
+	if aKey > bKey {
+		return 1
+	}
+	return 0
+}
+
+func provenanceHuman(p evaluationMetricProvenance) string {
+	agent := orDash(p.AgentID)
+	if p.AgentVersion != "" {
+		agent += "@" + p.AgentVersion
+	}
+	skills := "-"
+	if len(p.Skills) > 0 {
+		parts := make([]string, 0, len(p.Skills))
+		for _, skill := range p.Skills {
+			parts = append(parts, skill.ID+"@"+orDash(skill.ContentHash))
+		}
+		skills = strings.Join(parts, ",")
+	}
+	sampling := "unknown"
+	if p.SamplingAvailable {
+		sampling = p.Sampling
+	}
+	environment := "unknown"
+	if p.Environment.Available {
+		environment = fmt.Sprintf("timeout=%d task_timeout=%d run_timeout=%d max_output_bytes=%d continue_on_failure=%t",
+			p.Environment.TimeoutSeconds, p.Environment.TaskTimeoutSeconds, p.Environment.RunTimeoutSeconds,
+			p.Environment.MaxOutputBytes, p.Environment.ContinueOnFailure)
+	}
+	return fmt.Sprintf("agent=%s requested_model=%s resolved_model=%s model=%s skills=%s sampling=%s environment=%s",
+		agent, orDash(p.RequestedModel), orDash(p.ResolvedModel), orDash(p.Model), skills, sampling, environment)
+}
+
 func sortedMapKeys[V any](m map[string]V) []string {
 	keys := make([]string, 0, len(m))
 	for k := range m {
@@ -1264,61 +1489,42 @@ func sortedMapKeys[V any](m map[string]V) []string {
 	return keys
 }
 
-func runMetricMap(result *evaluation.Result) map[string]evaluationMetricCompatibility {
+func runMetricMap(result *evaluation.Result, provenance evaluationMetricProvenance) map[string]evaluationMetricCompatibility {
 	out := make(map[string]evaluationMetricCompatibility)
 	if result == nil {
 		return out
 	}
 	for metricName, measurement := range result.Measurements {
-		compatibility := evaluationMetricCompatibility{
-			Metric:     metricName,
-			Benchmark:  result.BenchmarkID,
-			Version:    result.BenchmarkVersion,
-			Task:       result.TaskID,
-			Definition: result.DefinitionHash,
-			Unit:       measurement.Unit,
-			Source:     measurement.Source,
-		}
+		compatibility := evaluationCompatibilityFor(result, provenance, metricName, measurement)
 		out[metricCompatibilityKey(compatibility)] = compatibility
 	}
 	return out
 }
 
-func runMetricCompatibilityByName(result *evaluation.Result, name string) (evaluationMetricCompatibility, bool) {
+func runMetricCompatibilityByName(result *evaluation.Result, name string, provenance evaluationMetricProvenance) (evaluationMetricCompatibility, bool) {
 	if result == nil {
 		return evaluationMetricCompatibility{}, false
 	}
-	for metricName, measurement := range result.Measurements {
-		if metricName != name {
-			continue
-		}
-		return evaluationMetricCompatibility{
-			Metric: metricName, Benchmark: result.BenchmarkID,
-			Version: result.BenchmarkVersion, Task: result.TaskID,
-			Definition: result.DefinitionHash, Unit: measurement.Unit,
-			Source: measurement.Source,
-		}, true
+	measurement, ok := result.Measurements[name]
+	if !ok {
+		return evaluationMetricCompatibility{}, false
 	}
-	return evaluationMetricCompatibility{}, false
+	return evaluationCompatibilityFor(result, provenance, name, measurement), true
 }
 
-func runMeasurementValue(result *evaluation.Result, key string) *float64 {
+func runMeasurementValue(result *evaluation.Result, compatibility evaluationMetricCompatibility) *float64 {
 	if result == nil {
 		return nil
 	}
-	for metricName, measurement := range result.Measurements {
-		compatibility := evaluationMetricCompatibility{
-			Metric: metricName, Benchmark: result.BenchmarkID,
-			Version: result.BenchmarkVersion, Task: result.TaskID,
-			Definition: result.DefinitionHash,
-			Unit:       measurement.Unit, Source: measurement.Source,
-		}
-		if metricCompatibilityKey(compatibility) == key && measurement.Available && measurement.Value != nil {
-			value := *measurement.Value
-			return &value
-		}
+	measurement, ok := result.Measurements[compatibility.Metric]
+	if !ok || measurement.Unit != compatibility.Unit || measurement.Source != compatibility.Source {
+		return nil
 	}
-	return nil
+	if !measurement.Available || measurement.Value == nil {
+		return nil
+	}
+	value := *measurement.Value
+	return &value
 }
 
 func runBenchmarkRunDiff(env Env, args []string) error {
@@ -1361,34 +1567,38 @@ func runBenchmarkRunDiff(env Env, args []string) error {
 		}
 	}
 
-	loadRun := func(id string) (*runner.Run, *evaluation.Result, error) {
+	loadRun := func(id string) (*runner.Run, *evaluation.Result, evaluationMetricProvenance, error) {
 		runsDir := filepath.Join(env.WorkDir, ".apex", "runs")
 		runDir := filepath.Join(runsDir, id)
 		if _, statErr := os.Lstat(filepath.Join(runDir, runner.RunFileName)); statErr != nil {
 			if os.IsNotExist(statErr) {
-				return nil, nil, fmt.Errorf("run %q not found", id)
+				return nil, nil, evaluationMetricProvenance{}, fmt.Errorf("run %q not found", id)
 			}
-			return nil, nil, fmt.Errorf("cannot inspect run %q: %w", id, statErr)
+			return nil, nil, evaluationMetricProvenance{}, fmt.Errorf("cannot inspect run %q: %w", id, statErr)
 		}
 		r, err := runner.LoadRun(runDir)
 		if err != nil {
-			return nil, nil, fmt.Errorf("cannot read run %q: %w", id, err)
+			return nil, nil, evaluationMetricProvenance{}, fmt.Errorf("cannot read run %q: %w", id, err)
 		}
 		result, err := evaluation.ReadEvaluationStrict(runDir)
 		if err != nil {
 			if errors.Is(err, evaluation.ErrNotFound) {
-				return r, nil, nil
+				return r, nil, evaluationMetricProvenance{}, nil
 			}
-			return nil, nil, fmt.Errorf("cannot read evaluation for run %q: %w", id, err)
+			return nil, nil, evaluationMetricProvenance{}, fmt.Errorf("cannot read evaluation for run %q: %w", id, err)
 		}
-		return r, result, nil
+		provenance, err := loadEvaluationProvenance(r, runDir, result)
+		if err != nil {
+			return nil, nil, evaluationMetricProvenance{}, fmt.Errorf("cannot read provenance for run %q: %w", id, err)
+		}
+		return r, result, provenance, nil
 	}
 
-	baselineRun, baselineEval, err := loadRun(baselineID)
+	baselineRun, baselineEval, baselineProvenance, err := loadRun(baselineID)
 	if err != nil {
 		return err
 	}
-	candidateRun, candidateEval, err := loadRun(candidateID)
+	candidateRun, candidateEval, candidateProvenance, err := loadRun(candidateID)
 	if err != nil {
 		return err
 	}
@@ -1404,8 +1614,8 @@ func runBenchmarkRunDiff(env Env, args []string) error {
 		candidateIdentity.EvaluationID = &id
 	}
 
-	baselineMetrics := runMetricMap(baselineEval)
-	candidateMetrics := runMetricMap(candidateEval)
+	baselineMetrics := runMetricMap(baselineEval, baselineProvenance)
+	candidateMetrics := runMetricMap(candidateEval, candidateProvenance)
 	diff := runDiffResult{
 		Baseline: baselineIdentity, Candidate: candidateIdentity,
 		CompatibleMetrics:    make([]runDiffMetricComparison, 0),
@@ -1430,8 +1640,8 @@ func runBenchmarkRunDiff(env Env, args []string) error {
 		baselineCompatibility, baselinePresent := baselineMetrics[key]
 		candidateCompatibility, candidatePresent := candidateMetrics[key]
 		if baselinePresent && candidatePresent {
-			baselineValue := runMeasurementValue(baselineEval, key)
-			candidateValue := runMeasurementValue(candidateEval, key)
+			baselineValue := runMeasurementValue(baselineEval, baselineCompatibility)
+			candidateValue := runMeasurementValue(candidateEval, candidateCompatibility)
 			var absoluteDifference *float64
 			if baselineValue != nil && candidateValue != nil {
 				difference := *candidateValue - *baselineValue
@@ -1451,26 +1661,26 @@ func runBenchmarkRunDiff(env Env, args []string) error {
 			continue
 		}
 
-		_, baselineNamePresent := runMetricCompatibilityByName(baselineEval, candidateCompatibility.Metric)
-		_, candidateNamePresent := runMetricCompatibilityByName(candidateEval, baselineCompatibility.Metric)
+		_, baselineNamePresent := runMetricCompatibilityByName(baselineEval, candidateCompatibility.Metric, baselineProvenance)
+		_, candidateNamePresent := runMetricCompatibilityByName(candidateEval, baselineCompatibility.Metric, candidateProvenance)
 		namePresent := baselinePresent && candidateNamePresent
 		if !namePresent {
 			namePresent = candidatePresent && baselineNamePresent
 		}
 		if namePresent {
 			if baselinePresent {
-				other, _ := runMetricCompatibilityByName(candidateEval, baselineCompatibility.Metric)
+				other, _ := runMetricCompatibilityByName(candidateEval, baselineCompatibility.Metric, candidateProvenance)
 				diff.IncompatibleMetrics = append(diff.IncompatibleMetrics, runDiffMetricCompatibility{Metric: baselineCompatibility.Metric, BaselineCompatibility: &baselineCompatibility, CandidateCompatibility: &other})
 			} else {
-				other, _ := runMetricCompatibilityByName(baselineEval, candidateCompatibility.Metric)
+				other, _ := runMetricCompatibilityByName(baselineEval, candidateCompatibility.Metric, baselineProvenance)
 				diff.IncompatibleMetrics = append(diff.IncompatibleMetrics, runDiffMetricCompatibility{Metric: candidateCompatibility.Metric, BaselineCompatibility: &other, CandidateCompatibility: &candidateCompatibility})
 			}
 			continue
 		}
 		if baselinePresent {
-			diff.BaselineOnlyMetrics = append(diff.BaselineOnlyMetrics, runDiffMetricPresence{Compatibility: baselineCompatibility, Value: runMeasurementValue(baselineEval, key)})
+			diff.BaselineOnlyMetrics = append(diff.BaselineOnlyMetrics, runDiffMetricPresence{Compatibility: baselineCompatibility, Value: runMeasurementValue(baselineEval, baselineCompatibility)})
 		} else if candidatePresent {
-			diff.CandidateOnlyMetrics = append(diff.CandidateOnlyMetrics, runDiffMetricPresence{Compatibility: candidateCompatibility, Value: runMeasurementValue(candidateEval, key)})
+			diff.CandidateOnlyMetrics = append(diff.CandidateOnlyMetrics, runDiffMetricPresence{Compatibility: candidateCompatibility, Value: runMeasurementValue(candidateEval, candidateCompatibility)})
 		}
 	}
 
@@ -1599,7 +1809,14 @@ func runBenchmarkRun(env Env, args []string) error {
 		fmt.Fprintf(env.Stdout, "Results: status=%s passed=%d failed=%d timed_out=%d errors=%d\n", detail.Results.Status, detail.Results.Summary.Passed, detail.Results.Summary.Failed, detail.Results.Summary.TimedOut, detail.Results.Summary.Errors)
 	}
 	if detail.Evaluation != nil {
-		fmt.Fprintf(env.Stdout, "Evaluation: %s status=%s score=%.2f%%\n", detail.Evaluation.EvaluationID, detail.Evaluation.Status, detail.Evaluation.Task.Score)
+		coverage := evaluation.ComputeEvidenceCoverage(detail.Evaluation)
+		eligibility := evaluation.ComputeAnalysisEligibility(detail.Evaluation)
+		fmt.Fprintf(env.Stdout, "Evaluation: %s status=%s score=%.2f%% observed_checks=%d/%d analysis_eligible=%t\n",
+			detail.Evaluation.EvaluationID, detail.Evaluation.Status, detail.Evaluation.Task.Score,
+			coverage.ObservedChecks, coverage.ExpectedChecks, eligibility.Eligible)
+		if len(eligibility.Reasons) > 0 {
+			fmt.Fprintf(env.Stdout, "Analysis eligibility reasons: %s\n", strings.Join(eligibility.Reasons, ","))
+		}
 	}
 	if detail.AgentResult != nil {
 		fmt.Fprintf(env.Stdout, "Agent: %s status=%s model=%s\n", detail.AgentResult.Adapter.ID, detail.AgentResult.Status, detail.AgentResult.ResolvedModel)

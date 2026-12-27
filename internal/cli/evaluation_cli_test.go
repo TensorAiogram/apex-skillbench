@@ -609,6 +609,14 @@ func TestBenchmarkRunDiff(t *testing.T) {
 	candidatePassed := 7.0
 	baselineEval.Measurements[evaluation.MetricPassedChecks] = evaluation.Measurement{Available: true, Source: "evaluator", Unit: "checks", Value: &baselinePassed}
 	candidateEval.Measurements[evaluation.MetricPassedChecks] = evaluation.Measurement{Available: true, Source: "evaluator", Unit: "checks", Value: &candidatePassed}
+	baselineEval.EvidenceHash, err = evaluation.EvidenceHash(baselineEval)
+	if err != nil {
+		t.Fatal(err)
+	}
+	candidateEval.EvidenceHash, err = evaluation.EvidenceHash(candidateEval)
+	if err != nil {
+		t.Fatal(err)
+	}
 	baselineBytes, err := json.Marshal(baselineEval)
 	if err != nil {
 		t.Fatal(err)
@@ -953,6 +961,10 @@ func TestBenchmarkTrends(t *testing.T) {
 		value := float64(index + 10)
 		result.Measurements[evaluation.MetricPassedChecks] = evaluation.Measurement{
 			Available: true, Source: "evaluator", Unit: "checks", Value: &value,
+		}
+		result.EvidenceHash, err = evaluation.EvidenceHash(result)
+		if err != nil {
+			t.Fatal(err)
 		}
 		updated, err := json.Marshal(result)
 		if err != nil {
