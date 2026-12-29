@@ -70,6 +70,12 @@ jobs:
           echo "PostgreSQL server_version_num=${version_num}"
           test "${version_num}" -ge 180000
 
+      - name: Apply and verify PostgreSQL migrations
+        shell: bash
+        run: |
+          set -euo pipefail
+          go test -count=1 -v ./internal/persistence/postgres -run '^TestPostgreSQLLiveFoundation$'
+
       - name: Run T1 independent-process SIGKILL controller
         shell: bash
         run: |
