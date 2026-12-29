@@ -233,7 +233,7 @@ func readCreationState(t *testing.T, ctx context.Context, db *sql.DB, operationI
 		return b
 	}
 	var authorityCount int
-	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apex_operation_authority WHERE operation_id=$1`, operationID).Scan(&authorityCount); err != nil {
+	if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apex_operations WHERE operation_id=$1`, operationID).Scan(&authorityCount); err != nil {
 		b, _ := json.Marshal(map[string]any{"error": err.Error()})
 		return b
 	}
@@ -375,7 +375,7 @@ func TestPG18ProcessCrashController(t *testing.T) {
 			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apex_canonical_records WHERE operation_id=$1`, operationID).Scan(&canonicalCount); err != nil {
 				t.Fatal(err)
 			}
-			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apex_operation_authority WHERE operation_id=$1`, operationID).Scan(&authorityCount); err != nil {
+			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apex_operations WHERE operation_id=$1`, operationID).Scan(&authorityCount); err != nil {
 				t.Fatal(err)
 			}
 			if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apex_idempotency_outcomes WHERE command_key=$1`, operationID).Scan(&idemCount); err != nil {
@@ -400,7 +400,7 @@ func TestPG18ProcessCrashController(t *testing.T) {
 				if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apex_canonical_records WHERE operation_id=$1`, operationID).Scan(&canonicalCount); err != nil {
 					t.Fatal(err)
 				}
-				if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apex_operation_authority WHERE operation_id=$1`, operationID).Scan(&authorityCount); err != nil {
+				if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apex_operations WHERE operation_id=$1`, operationID).Scan(&authorityCount); err != nil {
 					t.Fatal(err)
 				}
 				if err := db.QueryRowContext(ctx, `SELECT COUNT(*) FROM apex_idempotency_outcomes WHERE command_key=$1`, operationID).Scan(&idemCount); err != nil {
