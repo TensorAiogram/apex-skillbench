@@ -1,0 +1,87 @@
+name: PostgreSQL 18 Process Crash Validation
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pg18-process-crash-${{ github.run_id }}
+  cancel-in-progress: false
+
+jobs:
+  process-crash:
+    name: PostgreSQL 18 independent-process SIGKILL validation
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_USER: apex_crash
+          POSTGRES_DB: postgres
+          POSTGRES_PASSWORD: ${{ secrets.APEX_POSTGRES_TEST_PASSWORD || format('apex_crash_ephemeral_{0}_{1}', github.run_id, github.run_attempt) }}
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U apex_crash -d postgres"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 20
+
+    env:
+      POSTGRES_PASSWORD: ${{ secrets.APEX_POSTGRES_TEST_PASSWORD || format('apex_crash_ephemeral_{0}_{1}', github.run_id, github.run_attempt) }}
+
+    steps:
+      - name: Check out repository
+        uses: actions/checkout@v4
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version: "1.24.4"
+          cache: true
+
+      - name: Create unique disposable database
+        shell: bash
+        run: |
+          set -euo pipefail
+          db="apex_crash_${GITHUB_RUN_ID}_${GITHUB_RUN_ATTEMPT}"
+          export PGPASSWORD="${POSTGRES_PASSWORD}"
+          createdb -h 127.0.0.1 -p 5432 -U apex_crash "${db}"
+          dsn="host=127.0.0.1 port=5432 user=apex_crash password=${POSTGRES_PASSWORD} dbname=${db} sslmode=disable"
+          echo "::add-mask::${POSTGRES_PASSWORD}"
+          echo "::add-mask::${dsn}"
+          {
+            echo "APEX_CRASH_DATABASE=${db}"
+            echo "APEX_POSTGRES_TEST_DSN=${dsn}"
+            echo "APEX_POSTGRES_TEST_ALLOW_DESTRUCTIVE=1"
+            echo "APEX_PG18_CRASH_EVIDENCE_DIR=${GITHUB_WORKSPACE}/artifacts/process-crash"
+          } >> "$GITHUB_ENV"
+
+      - name: Verify PostgreSQL 18 server
+        shell: bash
+        run: |
+          set -euo pipefail
+          export PGPASSWORD="${POSTGRES_PASSWORD}"
+          version_num="$(psql "host=127.0.0.1 port=5432 user=apex_crash dbname=${APEX_CRASH_DATABASE} sslmode=disable" -Atc "SHOW server_version_num")"
+          echo "PostgreSQL server_version_num=${version_num}"
+          test "${version_num}" -ge 180000
+
+      - name: Run T1 independent-process SIGKILL controller
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p "${APEX_PG18_CRASH_EVIDENCE_DIR}"
+          go test -count=1 -v ./internal/persistence/postgres -run '^TestPG18ProcessCrashController$'
+
+      - name: Upload crash evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: process-crash-evidence-${{ github.run_id }}-${{ github.run_attempt }}
+          path: artifacts/process-crash/
+          if-no-files-found: warn
+          retention-days: 30
