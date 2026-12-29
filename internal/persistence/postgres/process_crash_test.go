@@ -21,24 +21,27 @@ import (
 const processCrashModeEnv = "APEX_PG18_CRASH_MODE"
 
 type crashEvidence struct {
-	ExperimentID       string          `json:"experiment_id"`
-	Boundary           string          `json:"boundary"`
-	Status             string          `json:"status"`
-	WorkerPID          int             `json:"worker_pid,omitempty"`
-	WorkerStartTime    string          `json:"worker_start_time,omitempty"`
-	WorkerExecutable   string          `json:"worker_executable,omitempty"`
-	RecoveryPID        int             `json:"recovery_pid,omitempty"`
-	RecoveryStartTime  string          `json:"recovery_start_time,omitempty"`
-	RecoveryExecutable string          `json:"recovery_executable,omitempty"`
-	SIGKILLTimestamp   string          `json:"sigkill_timestamp,omitempty"`
-	WorkerExitStatus   string          `json:"worker_exit_status,omitempty"`
-	Marker             string          `json:"marker,omitempty"`
-	Resolution         string          `json:"resolution,omitempty"`
-	ResolutionError    string          `json:"resolution_error,omitempty"`
-	StateBefore        json.RawMessage `json:"state_before,omitempty"`
-	StateAfter         json.RawMessage `json:"state_after,omitempty"`
-	DuplicateState     json.RawMessage `json:"duplicate_state,omitempty"`
-	Limitations        []string        `json:"limitations,omitempty"`
+	ExperimentID        string          `json:"experiment_id"`
+	Boundary            string          `json:"boundary"`
+	Status              string          `json:"status"`
+	WorkerPID           int             `json:"worker_pid,omitempty"`
+	WorkerStartTime     string          `json:"worker_start_time,omitempty"`
+	WorkerExecutable    string          `json:"worker_executable,omitempty"`
+	RecoveryPID         int             `json:"recovery_pid,omitempty"`
+	RecoveryStartTime   string          `json:"recovery_start_time,omitempty"`
+	RecoveryExecutable  string          `json:"recovery_executable,omitempty"`
+	SIGKILLTimestamp    string          `json:"sigkill_timestamp,omitempty"`
+	WorkerExitStatus    string          `json:"worker_exit_status,omitempty"`
+	Marker              string          `json:"marker,omitempty"`
+	Resolution          string          `json:"resolution,omitempty"`
+	ResolutionError     string          `json:"resolution_error,omitempty"`
+	StateBefore         json.RawMessage `json:"state_before,omitempty"`
+	StateAfter          json.RawMessage `json:"state_after,omitempty"`
+	DuplicateState      json.RawMessage `json:"duplicate_state,omitempty"`
+	DuplicatePID        int             `json:"duplicate_pid,omitempty"`
+	DuplicateStartTime  string          `json:"duplicate_start_time,omitempty"`
+	DuplicateExecutable string          `json:"duplicate_executable,omitempty"`
+	Limitations         []string        `json:"limitations,omitempty"`
 }
 
 func processStartTime(pid int) string {
@@ -242,21 +245,27 @@ func readCreationState(t *testing.T, ctx context.Context, db *sql.DB, operationI
 		b, _ := json.Marshal(map[string]any{"error": err.Error()})
 		return b
 	}
-	var highText, tip, allocatorText string
+	var highText string
+	var tip sql.NullString
 	if err := db.QueryRowContext(ctx, `SELECT journal_highest_sequence::text, journal_global_tip_digest FROM apex_store_state WHERE singleton=TRUE`).Scan(&highText, &tip); err != nil {
 		b, _ := json.Marshal(map[string]any{"error": err.Error()})
 		return b
 	}
-	if err := db.QueryRowContext(ctx, `SELECT allocated_maximum::text FROM apex_allocator_state WHERE singleton=TRUE`).Scan(&allocatorText); err != nil {
+	var allocatorText string
+	if err := db.QueryRowContext(ctx, `SELECT maximum::text FROM apex_sequence_allocators WHERE allocator_name='canonical_journal_sequence'`).Scan(&allocatorText); err != nil {
 		b, _ := json.Marshal(map[string]any{"error": err.Error()})
 		return b
+	}
+	tipValue := any(nil)
+	if tip.Valid {
+		tipValue = tip.String
 	}
 	b, _ := json.Marshal(map[string]any{
 		"canonical_records":       canonicalCount,
 		"operation_authority":     authorityCount,
 		"idempotency_rows":        idemCount,
 		"global_highest_sequence": highText,
-		"global_tip_digest":       tip,
+		"global_tip_digest":       tipValue,
 		"allocator_maximum":       allocatorText,
 	})
 	return b
@@ -390,6 +399,7 @@ func TestPG18ProcessCrashController(t *testing.T) {
 		var duplicateState json.RawMessage
 		var duplicatePID int
 		var duplicateStart string
+		var duplicateExecutable string
 		if boundary == "committed-before-ack-t1" || boundary == "unknown-after-commit-t1" {
 			result, err := VerifyOperationCreation(ctx, db, operationID)
 			if err != nil || len(result.Records) != 2 {
@@ -417,6 +427,10 @@ func TestPG18ProcessCrashController(t *testing.T) {
 			}
 			duplicatePID = duplicateCmd.Process.Pid
 			duplicateStart = processStartTime(duplicatePID)
+			duplicateExecutable, err = executableIdentity(os.Args[0])
+			if err != nil {
+				t.Fatalf("duplicate executable identity: %v", err)
+			}
 			if err := duplicateCmd.Wait(); err != nil {
 				status = "FAIL"
 				resolutionError = fmt.Sprintf("duplicate process failed: %v stderr=%s", err, duplicateErr.String())
@@ -441,8 +455,23 @@ func TestPG18ProcessCrashController(t *testing.T) {
 			SIGKILLTimestamp: sigkillTime, WorkerExitStatus: exitStatus + " / " + signalName,
 			Marker: workerMarker, Resolution: resolution, ResolutionError: resolutionError,
 			StateBefore: before, StateAfter: after, DuplicateState: duplicateState,
+			DuplicatePID: duplicatePID, DuplicateStartTime: duplicateStart, DuplicateExecutable: duplicateExecutable,
 			Limitations: []string{"process-crash only; no host crash, power loss, failover or physical restore"},
 		}
+		for name, raw := range map[string]json.RawMessage{"state_before": before, "state_after": after, "duplicate_state": duplicateState} {
+			if len(raw) > 0 {
+				var snapshot map[string]any
+				if err := json.Unmarshal(raw, &snapshot); err != nil {
+					status = "FAIL"
+					resolutionError = fmt.Sprintf("%s is invalid JSON: %v", name, err)
+				} else if _, hasError := snapshot["error"]; hasError {
+					status = "FAIL"
+					resolutionError = fmt.Sprintf("%s snapshot contains error: %v", name, snapshot["error"])
+				}
+			}
+		}
+		evidence.Status = status
+		evidence.ResolutionError = resolutionError
 		writeCrashEvidence(t, evidenceDir, boundary, evidence)
 		_ = stdout.String()
 		_ = stderr.String()
